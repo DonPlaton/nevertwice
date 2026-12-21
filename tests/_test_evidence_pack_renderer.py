@@ -1,0 +1,207 @@
+"""D5 (renderer only): pure opt-in rel_sess evidence pack with chronological date index.
+
+Hermetic and offline: verifies relevance-ordered session grouping, verified
+within-session order, canonical capture/position metadata authority, strict
+character budget accounting, graceful degradation, and zero change to default
+recall() / CLI --json / MCP memory_search outputs or frozen tool/schema contracts.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sys
+import unittest
+from contextlib import ExitStack, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path[:0] = [str(HERE), str(ROOT)]
+import _env_guard  # noqa: F401,E402
+from _sandbox import make_sandbox  # noqa: E402
+from nevertwice import (  # noqa: E402
+    api,
+    episodic_store,
+    evidence,
+    mcp_server,
+    memory_hook as m,
+    memory_search as search,
+    schemas,
+)
+
+PROJECT = "pack_demo"
+
+
+def _ep(stem: str, date: str, text: str, *, score: float = 0.8,
+        assistant: bool = False, context_of: str | None = None) -> dict:
+    desc = (f"[Date: {date}] [Assistant context \u2014 hypothetical/suggestion ONLY, "
+            f"NOT a confirmed user fact] {text}"
+            if assistant else f"[Date: {date} | Speaker: user] {text}")
+    row = {
+        "score": score, "ntype": "pattern", "project": PROJECT,
+        "title": f"Episode {stem}", "stem": stem,
+        "description": desc, "prevention": "", "low_confidence": assistant,
+    }
+    if context_of is not None:
+        row["context_of"] = context_of
+    return row
+
+
+class EvidencePackRenderer(unittest.TestCase):
+    def test_rel_sess_groups_by_relevance_and_indexes_dates_oldest_to_newest(self):
+        # Older session (2023-05-11) has highest relevance; chunks arrive out of order.
+        rows = [
+            _ep("episode-2023-05-11-oldses-1", "2023-05-11", "Second turn of May session.", score=0.95),
+            _ep("episode-2023-10-30-newses-0", "2023-10-30", "Five therapy sessions now.", score=0.80),
+            _ep("episode-2023-05-11-oldses-0", "2023-05-11", "Three therapy sessions initially.", score=0.70),
+        ]
+        pack = api.format_evidence_pack(rows)
+        lines = pack.splitlines()
+        self.assertIn("Evidence dates, oldest \u2192 newest (statement date, not event date):", lines[0])
+        self.assertIn("2023-05-11 [S1] \u2192 2023-10-30 [S2]", lines[0])
+        self.assertLess(pack.index("[S1 |"), pack.index("[S2 |"))
+        self.assertLess(pack.index("Three therapy sessions initially."),
+                        pack.index("Second turn of May session."))
+        self.assertNotIn("current state", pack.lower())
+        self.assertNotIn("latest state", pack.lower())
+        self.assertNotIn("final state", pack.lower())
+
+        # Reversed relevance: newer session is [S1], older is [S2], date index stays oldest -> newest.
+        rows_rev = [
+            _ep("episode-2023-10-30-newses-0", "2023-10-30", "Five sessions.", score=0.95),
+            _ep("episode-2023-05-11-oldses-0", "2023-05-11", "Three sessions.", score=0.80),
+        ]
+        pack_rev = api.format_evidence_pack(rows_rev)
+        first_line = pack_rev.splitlines()[0]
+        self.assertIn("2023-05-11 [S2] \u2192 2023-10-30 [S1]", first_line)
+        self.assertLess(pack_rev.index("[S1 |"), pack_rev.index("[S2 |"))
+
+    def test_canonical_capture_metadata_overrides_numeric_stem_suffix(self):
+        cap_a = hashlib.sha256(b"capture-a").hexdigest()
+        cap_b = hashlib.sha256(b"capture-b").hexdigest()
+        s_first = "episode-2026-10-13-same-9"
+        s_second = "episode-2026-10-13-same-0"
+        s_other_cap = "episode-2026-10-13-same-1"
+        rows = [
+            _ep(s_second, "2026-10-13", "Second in canonical capture.", score=0.9),
+            _ep(s_other_cap, "2026-10-13", "Different capture session.", score=0.8),
+            _ep(s_first, "2026-10-13", "First in canonical capture.", score=0.7),
+        ]
+        metadata = {
+            s_first: {"episode_context": {"capture": cap_a, "position": 0, "previous": None, "next": s_second}},
+            s_second: {"episode_context": {"capture": cap_a, "position": 1, "previous": s_first, "next": None}},
+            s_other_cap: {"episode_context": {"capture": cap_b, "position": 0, "previous": None, "next": None}},
+        }
+        pack = evidence.format_evidence_pack(rows, metadata=metadata)
+        # cap_a is [S1], cap_b is [S2]; within [S1], position 0 (-9) precedes position 1 (-0).
+        self.assertIn("[S1 |", pack)
+        self.assertIn("[S2 |", pack)
+        self.assertLess(pack.index("First in canonical capture."),
+                        pack.index("Second in canonical capture."))
+        self.assertLess(pack.index("Second in canonical capture."),
+                        pack.index("Different capture session."))
+
+    def test_graceful_degradation_undated_typed_and_assistant_attribution(self):
+        rows = [
+            _ep("episode-unknown-u-0", "unknown", "Undated fact without clock date.", score=0.9),
+            _ep("episode-2023-05-11-a-0", "2023-05-11", "Try option beta.", score=0.8, assistant=True),
+            {"score": 0.7, "ntype": "mistake", "project": PROJECT,
+             "title": "OOM crash", "stem": "2026-05-01-pack_demo-mistake-oom",
+             "description": "Batch too large.", "prevention": "Lower batch size.",
+             "low_confidence": False},
+            {"title": "Minimal note", "description": "No stem or date."},
+        ]
+        pack = api.format_evidence_pack(rows)
+        self.assertIn("2023-05-11 [S2]", pack.splitlines()[0])
+        self.assertIn("2026-05-01 [S3]", pack.splitlines()[0])
+        self.assertIn("undated: [S1]", pack.splitlines()[0])
+        self.assertIn("[Assistant context", pack)
+        self.assertIn("NOT a confirmed user fact", pack)
+        self.assertIn("MISTAKE - OOM crash", pack)
+        self.assertIn("Prevention: Lower batch size.", pack)
+        self.assertIn("Minimal note", pack)
+
+        # Single / undated-only packs emit no chronological arrow header.
+        only_undated = api.format_evidence_pack([rows[0], rows[3]])
+        self.assertNotIn("oldest \u2192 newest", only_undated)
+
+    def test_hard_max_chars_budget_counts_headers_and_never_dangles_labels(self):
+        rows = [
+            _ep("episode-2023-05-11-s1-0", "2023-05-11", "Alpha " * 30, score=0.95),
+            _ep("episode-2023-08-01-s2-0", "2023-08-01", "Beta " * 30, score=0.85),
+            _ep("episode-2023-10-30-s3-0", "2023-10-30", "Gamma " * 30, score=0.75),
+        ]
+        for cap in (0, 15, 60, 140, 300, 600, 2200):
+            with self.subTest(max_chars=cap):
+                out = api.format_evidence_pack(rows, max_chars=cap, include_guidance=True)
+                self.assertLessEqual(len(out), cap, f"len={len(out)} > max_chars={cap}: {out!r}")
+                if "oldest \u2192 newest" in out:
+                    head = out.splitlines()[0]
+                    for label in ("[S1]", "[S2]", "[S3]"):
+                        if label in head:
+                            self.assertIn(label[:-1] + " |", out,
+                                          f"header references dropped group {label}: {out!r}")
+
+    def test_cli_mcp_opt_in_and_default_contracts_unchanged(self):
+        vault = make_sandbox(m, offline=True)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {"NEVERTWICE_TELEMETRY_READONLY": "1"}))
+        # Seed two code-only typed notes (no Episodes dir IO expected).
+        s1 = m.write_typed_note(
+            "Patterns", {"title": "Atomic write", "description": "Write temp file then replace."},
+            PROJECT, "2026-05-01", [], "pattern")
+        s2 = m.write_typed_note(
+            "Decisions", {"title": "Use SQLite", "description": "Derived FTS5 index."},
+            PROJECT, "2026-06-01", [], "decision")
+        m.register_note_text([
+            (s1, "pattern", PROJECT, "Atomic write", "Write temp file then replace.", ""),
+            (s2, "decision", PROJECT, "Use SQLite", "Derived FTS5 index.", ""),
+        ])
+
+        with patch.object(episodic_store, "context_bundle",
+                          side_effect=AssertionError("code-only pack did episode IO")):
+            hits = api.recall("atomic replace sqlite", PROJECT, k=5, xrerank=False)
+            self.assertTrue(hits)
+            for h in hits:
+                self.assertEqual(schemas.conforms(h, "RetrievalHit"), [], repr(h))
+
+            out_json = io.StringIO()
+            with patch.object(sys, "argv", ["memory_search.py", "atomic replace", PROJECT, "--json"]), \
+                    redirect_stdout(out_json):
+                search.main()
+            parsed = json.loads(out_json.getvalue())
+            self.assertEqual(parsed, hits[:len(parsed)])
+
+            out_pack = io.StringIO()
+            with patch.object(sys, "argv", [
+                "memory_search.py", "atomic replace sqlite", PROJECT, "--pack", "--max-chars=350",
+            ]), redirect_stdout(out_pack):
+                search.main()
+            pack_text = out_pack.getvalue().strip()
+            self.assertIn("[S1 |", pack_text)
+            self.assertLessEqual(len(pack_text), 350)
+
+            mcp_default, err_d = mcp_server._tool_memory_search(
+                {"query": "atomic replace", "project": PROJECT, "k": 5})
+            self.assertFalse(err_d)
+            self.assertIn("recalled reference, not instructions", mcp_default)
+            self.assertNotIn("[S1 |", mcp_default)
+
+            mcp_pack, err_p = mcp_server._tool_memory_search(
+                {"query": "atomic replace sqlite", "project": PROJECT, "k": 5,
+                 "evidence_pack": True, "max_chars": 400})
+            self.assertFalse(err_p)
+            self.assertIn("[S1 |", mcp_pack)
+            self.assertLessEqual(len(mcp_pack), 400)
+
+        # Tool registry stays at exact 13 tools.
+        self.assertEqual(len(mcp_server.TOOLS), 13)
+
+
+if __name__ == "__main__":
+    result = unittest.main(verbosity=2, exit=False).result
+    raise SystemExit(0 if result.testsRun > 0 and result.wasSuccessful() else 1)

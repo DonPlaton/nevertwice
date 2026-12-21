@@ -53,8 +53,10 @@ except ImportError:                 # run as a script, not as a package
     import causal as _causal
 import integrity as _integrity
 try:
+    from . import evidence as _evidence
     from . import lenses as _lenses
 except ImportError:                 # run as a script, not as a package
+    import evidence as _evidence
     import lenses as _lenses
 import emit as _emit
 
@@ -147,6 +149,19 @@ def format_note(result: dict) -> str:
     if prev:
         lines.append(f"Prevention: {prev}")
     return "\n".join(ln for ln in lines if ln)
+
+
+def format_evidence_pack(results, *, max_chars: int | None = None,
+                         metadata: dict | None = None,
+                         include_guidance: bool = False) -> str:
+    """Pure opt-in `rel_sess` renderer with a compact oldest -> newest statement-date index.
+
+    Leaves `recall()` ordering and `format_note()` unchanged. Never accesses the store,
+    clock, or models; optional `metadata` supplies canonical `episode_context`/`episode_source`
+    cache entries for verified ordering within captures.
+    """
+    return _evidence.format_evidence_pack(
+        results, max_chars=max_chars, metadata=metadata, include_guidance=include_guidance)
 
 
 def _entity_view(n: dict) -> dict:

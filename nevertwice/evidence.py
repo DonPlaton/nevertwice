@@ -1,6 +1,7 @@
 """Shared role eligibility for derived retrieval views; no engine or store imports."""
 from __future__ import annotations
 
+from datetime import datetime
 import re
 
 
@@ -142,3 +143,243 @@ def complete_context(hits: list[dict], neighbors: dict, query: str | None,
             if sum(size(hit) for hit in proposed) <= ceiling:
                 return proposed + hits[k:]
     return hits
+
+
+_VALID_CONTEXT_KEYS = frozenset(("capture", "position", "previous", "next"))
+_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_FRAME_DATE_RE = re.compile(r"\A\[Date:\s*(\d{4}-\d{2}-\d{2})(?:\s*\|[^\]]*)?\]")
+_EPISODE_STEM_DATE_RE = re.compile(r"\Aepisode-(\d{4}-\d{2}-\d{2})-")
+_TYPED_STEM_DATE_RE = re.compile(r"\A(\d{4}-\d{2}-\d{2})-")
+_CAPTURE_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_SOURCE_OWNER_RE = re.compile(r"(?:^|/)([0-9a-f]{32})-[0-9a-f]{16}\.md\Z")
+_PACK_GUIDANCE = (
+    "For state questions, compare dated statements about the same subject and property; "
+    "prefer a later applicable update while respecting historical scope, negation, and "
+    "uncertainty. A later statement alone does not establish replacement."
+)
+
+
+def _valid_iso_day(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cand = value.strip()[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cand):
+        return None
+    try:
+        datetime.strptime(cand, "%Y-%m-%d")
+        return cand
+    except ValueError:
+        return None
+
+
+def _valid_episode_context(meta_entry: dict | None) -> dict | None:
+    if not isinstance(meta_entry, dict):
+        return None
+    frame = meta_entry.get("episode_context")
+    if (not isinstance(frame, dict) or set(frame) != _VALID_CONTEXT_KEYS
+            or not isinstance(frame.get("capture"), str)
+            or not _CAPTURE_HEX_RE.fullmatch(frame["capture"])
+            or type(frame.get("position")) is not int or frame["position"] < 0):
+        return None
+    return frame
+
+
+def _episode_stem_prefix_and_ordinal(stem: str) -> tuple[str | None, int | None]:
+    if not isinstance(stem, str) or not stem.startswith("episode-") or stem.startswith("episode-src-"):
+        return None, None
+    head, sep, tail = stem.rpartition("-")
+    if sep and tail.isdigit() and head.count("-") >= 2:
+        return head, int(tail)
+    return None, None
+
+
+def _statement_date(hit: dict, meta_entry: dict | None) -> str | None:
+    desc = str(hit.get("description") or (meta_entry or {}).get("desc") or "").lstrip()
+    fm = _FRAME_DATE_RE.match(desc)
+    if fm:
+        day = _valid_iso_day(fm.group(1))
+        if day:
+            return day
+    explicit = _valid_iso_day(hit.get("date"))
+    if explicit:
+        return explicit
+    stem = str(hit.get("stem") or "")
+    em = _EPISODE_STEM_DATE_RE.match(stem)
+    if em:
+        day = _valid_iso_day(em.group(1))
+        if day:
+            return day
+    tm = _TYPED_STEM_DATE_RE.match(stem)
+    if tm:
+        day = _valid_iso_day(tm.group(1))
+        if day:
+            return day
+    return None
+
+
+def _format_pack_item(hit: dict) -> str:
+    stem = str(hit.get("stem") or "")
+    desc = str(hit.get("description") or "").strip()
+    prev = str(hit.get("prevention") or "").strip()
+    earlier = str(hit.get("earlier_text") or "").strip()
+    if stem.startswith("episode-"):
+        lines = [desc] if desc else []
+        if prev:
+            lines.append(f"Prevention: {prev}")
+        if earlier:
+            lines.append(f"Earlier under this title: {earlier}")
+        return "\n".join(lines) if lines else str(hit.get("title") or stem)
+    nt = str(hit.get("ntype") or "").strip()
+    head = str(hit.get("title") or "").strip()
+    lines = [f"{nt.upper()} - {head}" if nt and head else (head or nt or stem)]
+    if desc:
+        lines.append(desc)
+    if prev:
+        lines.append(f"Prevention: {prev}")
+    if earlier:
+        lines.append(f"Earlier under this title: {earlier}")
+    return "\n".join(ln for ln in lines if ln)
+
+
+def format_evidence_pack(results, *, max_chars: int | None = None,
+                         metadata: dict | None = None,
+                         include_guidance: bool = False) -> str:
+    """Render ranked hits grouped by session in relevance order (`rel_sess`).
+
+    Pure and read-only (no engine, filesystem, or clock access):
+    - Groups stay ordered by highest-ranked member (relevance order).
+    - Within each group, verified `episode_context.position` wins over numeric
+      stem suffix; otherwise preserves input order.
+    - Adds a compact oldest -> newest statement-date index when >=2 groups are
+      present and at least one carries a validated ISO date (never labels any
+      session as current/final/latest state).
+    - Strictly enforces `len(output) <= max_chars` when `max_chars` is set,
+      recomputing the date index solely over admitted groups.
+    """
+    if max_chars is not None:
+        max_chars = int(max_chars)
+        if max_chars <= 0:
+            return ""
+    rows = list(results or ())
+    if not rows:
+        return ""
+    meta_map = metadata if isinstance(metadata, dict) else {}
+
+    # Assign each hit a stable group key (canonical capture -> context anchor ->
+    # episode session prefix + owner -> singleton item).
+    group_by_anchor: dict[str, str] = {}
+    group_order: list[str] = []
+    groups: dict[str, list[tuple[int, dict, dict | None, dict | None]]] = {}
+    for idx, hit in enumerate(rows):
+        if not isinstance(hit, dict):
+            continue
+        stem = str(hit.get("stem") or "")
+        meta_entry = meta_map.get(stem) if stem else None
+        frame = _valid_episode_context(meta_entry)
+        prefix, _ord = _episode_stem_prefix_and_ordinal(stem)
+        owner = None
+        if isinstance(meta_entry, dict) and isinstance(meta_entry.get("episode_source"), str):
+            om = _SOURCE_OWNER_RE.search(meta_entry["episode_source"].replace("\\", "/"))
+            if om:
+                owner = om.group(1)
+        ctx_of = str(hit.get("context_of") or "")
+        if frame is not None:
+            gkey = f"cap:{frame['capture']}"
+        elif ctx_of and ctx_of in group_by_anchor:
+            gkey = group_by_anchor[ctx_of]
+        elif prefix is not None:
+            gkey = f"ep:{owner or ''}:{prefix}"
+        else:
+            gkey = f"item:{idx}:{stem}"
+        if stem:
+            group_by_anchor.setdefault(stem, gkey)
+        if gkey not in groups:
+            groups[gkey] = []
+            group_order.append(gkey)
+        groups[gkey].append((idx, hit, meta_entry, frame))
+
+    if not group_order:
+        return ""
+
+    # Sort items inside each group and assemble group blocks (1-based labels [S1]..[Sn]).
+    rendered_groups: list[tuple[str, str | None, str]] = []
+    for gnum, gkey in enumerate(group_order, 1):
+        members = groups[gkey]
+        if all(frame is not None for _, _, _, frame in members):
+            ordered = sorted(members, key=lambda t: (t[3]["position"], t[0]))
+        elif all(
+            _episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[1] is not None
+            and not t[1].get("context_of")
+            for t in members
+        ) and len({
+            _episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[0]
+            for t in members
+        }) == 1:
+            ordered = sorted(
+                members,
+                key=lambda t: (_episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[1], t[0]),
+            )
+        else:
+            ordered = list(members)
+
+        dates = sorted({d for _, h, me, _ in ordered if (d := _statement_date(h, me))})
+        date_label = dates[0] if len(dates) == 1 else (
+            f"{dates[0]}..{dates[-1]}" if dates else "unknown")
+        sort_date = dates[0] if dates else None
+        label = f"S{gnum}"
+        header = f"[{label} | Statement date: {date_label}]"
+        body = "\n".join(_format_pack_item(h) for _, h, _, _ in ordered)
+        block = f"{header}\n{body}" if body else header
+        rendered_groups.append((label, sort_date, block))
+
+    def _assemble(admitted: list[tuple[str, str | None, str]], with_guidance: bool) -> str:
+        parts: list[str] = []
+        if len(admitted) >= 2 and any(d is not None for _, d, _ in admitted):
+            dated = sorted(
+                [(d, lbl) for lbl, d, _ in admitted if d is not None],
+                key=lambda pair: (pair[0], int(pair[1][1:])),
+            )
+            undated = [f"[{lbl}]" for lbl, d, _ in admitted if d is None]
+            nav = " \u2192 ".join(f"{d} [{lbl}]" for d, lbl in dated)
+            line = f"Evidence dates, oldest \u2192 newest (statement date, not event date): {nav}"
+            if undated:
+                line += f"; undated: {', '.join(undated)}"
+            parts.append(line)
+        if with_guidance:
+            parts.append(_PACK_GUIDANCE)
+        parts.extend(blk for _, _, blk in admitted)
+        return "\n\n".join(parts)
+
+    if max_chars is None:
+        return _assemble(rendered_groups, include_guidance)
+
+    full = _assemble(rendered_groups, include_guidance)
+    if len(full) <= max_chars:
+        return full
+
+    # Try dropping guidance only if it lets more complete groups fit.
+    admitted: list[tuple[str, str | None, str]] = []
+    for item in rendered_groups:
+        candidate = _assemble(admitted + [item], include_guidance)
+        if len(candidate) <= max_chars:
+            admitted.append(item)
+        else:
+            break
+    if admitted:
+        return _assemble(admitted, include_guidance)
+
+    if include_guidance:
+        for item in rendered_groups:
+            candidate = _assemble(admitted + [item], False)
+            if len(candidate) <= max_chars:
+                admitted.append(item)
+            else:
+                break
+        if admitted:
+            return _assemble(admitted, False)
+
+    # Even the top group alone exceeds max_chars: clip cleanly inside the cap.
+    first_only = rendered_groups[0][2]
+    if max_chars <= 3:
+        return first_only[:max_chars]
+    return first_only[:max_chars - 3].rstrip() + "..."

@@ -359,6 +359,7 @@ def main():
     rest = [a for a in argv if not a.startswith("--")]
     k = 10
     as_of_date = None
+    max_chars = None
     for a in flags:
         if a.startswith("--k="):
             # A typo used to fall through to the default 10 without a word, so the results
@@ -370,6 +371,15 @@ def main():
                 k = 0
             if k < 1:
                 print(f"--k= needs a positive integer, got {raw_k!r}", file=sys.stderr)
+                sys.exit(2)
+        elif a.startswith("--max-chars="):
+            raw_mc = a.split("=", 1)[1]
+            try:
+                max_chars = int(raw_mc)
+            except ValueError:
+                max_chars = 0
+            if max_chars < 1:
+                print(f"--max-chars= needs a positive integer, got {raw_mc!r}", file=sys.stderr)
                 sys.exit(2)
         elif a.startswith("--as-of="):
             as_of_date = a.split("=", 1)[1].strip()
@@ -424,7 +434,7 @@ def main():
         return
 
     usage = ("usage: nevertwice-search <query> [project] [--k=N] [--expand] [--expand-relations] "
-             "[--json] [--brief] [--rerank] [--xrerank] [--as-of=YYYY-MM-DD] | --entity=X [project] | "
+             "[--json] [--brief] [--pack] [--max-chars=N] [--rerank] [--xrerank] [--as-of=YYYY-MM-DD] | --entity=X [project] | "
              "--entities [project] | --relations [project] | --graph[=mermaid|dot|json] [project]")
     if "--help" in flags or "--h" in flags:
         print(usage)                       # asking for help is not an error
@@ -484,6 +494,11 @@ def main():
 
     if not top:
         print("(no results)")
+        return
+    if "--pack" in flags:
+        has_ep = any(str(r.get("stem") or "").startswith("episode-") for r in top)
+        meta = m.load_embed_cache() if has_ep else None
+        print(_evidence.format_evidence_pack(top, max_chars=max_chars, metadata=meta))
         return
     if "low-confidence" in mode:
         print("⚠ no confident match - nearest notes below may be off-topic:")
