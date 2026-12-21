@@ -79,7 +79,8 @@ def _as_result(h: dict, low: bool, record: dict) -> dict:
     return {"score": h.get("score", 0.0), "ntype": record.get("ntype"),
             "project": record.get("project"), "title": record.get("title"),
             "stem": h.get("stem"), "description": record.get("desc", ""),
-            "prevention": record.get("prevention", ""), "low_confidence": low}
+            "prevention": record.get("prevention", ""),
+            "low_confidence": bool(low or _evidence.is_hypothetical_entry(record))}
 
 
 def _ep_sess_key(stem: str) -> str | None:
@@ -101,13 +102,31 @@ def _lex_overlap(qtok: set, r: dict, s: str) -> float:
     return (ov / ((len(qtok) ** 0.5) or 1.0) + m._recur_boost(r)) if ov else 0.0
 
 
+def _bm25_ranked(qtok: set, pool: list[tuple[str, dict]],
+                 *, score_pool: list[tuple[str, dict]] | None = None) -> list[tuple[float, str, dict]]:
+    """IDF-weighted BM25 ranking with deterministic stem tie-break and recurrence prior."""
+    if not qtok or not pool:
+        return []
+    bm25 = m._bm25_scores(qtok, pool if score_pool is None else score_pool)
+    scored = []
+    for s, r in pool:
+        sc = bm25.get(s, 0.0)
+        if sc > 0:
+            scored.append((sc + m._recur_boost(r), s, r))
+    scored.sort(key=lambda x: (-x[0], x[1]))   # stem tie-break: stable across hash seeds
+    return scored
+
+
 def _lexical_only(query: str, project: str | None, k: int, cache: dict,
                   *, excluded_count: int = 0) -> list[dict]:
     """Pure lexical recall for a store with no usable embeddings (#32) - so a user
     who never ran an embedder (no Ollama, no cloud key) still gets recall instead of
     nothing. Prefers the SQLite FTS5 index (bm25, scales, indexes text-only notes);
-    falls back to token overlap over the cached note text when FTS is unavailable.
+    falls back to IDF-weighted BM25 over the cached note text when FTS is unavailable.
     Always flagged low_confidence - lexical is a weaker signal than confident semantic."""
+    eligible_items = [(s, r) for s, r in cache.items()
+                      if isinstance(r, dict) and (not project or r.get("project") == project)]
+    qtok = _query_tokens(query)
     try:
         idx = m._scale_index()
         if idx:
@@ -117,29 +136,32 @@ def _lexical_only(query: str, project: str | None, k: int, cache: dict,
             if hits and "lexical" in mode:
                 out = [_as_result(h, True, cache[h["stem"]])
                        for h in hits if h.get("stem") in cache][:k]
-                qtok = _query_tokens(query)
-                for h in out:
-                    # bm25 on a tiny corpus is legitimately ~0 - floor it with the token-overlap
-                    # score so a real hit never reads as 0.0 (agents filtering score>0 kept them)
-                    if h["score"] <= 0 and qtok:
-                        h["score"] = round(_lex_overlap(qtok, {
-                            "title": h["title"], "desc": h["description"],
-                            "prevention": h["prevention"]}, h["stem"]), 3)
+                if out and any(h["score"] <= 0 for h in out):
+                    if all(h["score"] <= 0 for h in out) and qtok:
+                        # Tiny-corpus SQLite bm25() can yield <= 0 for every hit; rescore
+                        # the whole slice uniformly with BM25 so score families never mix.
+                        bm25 = m._bm25_scores(qtok, eligible_items)
+                        for h in out:
+                            rec = cache[h["stem"]]
+                            sc = bm25.get(h["stem"], 0.0)
+                            if sc > 0:
+                                h["score"] = round(sc + m._recur_boost(rec), 3)
+                        out.sort(key=lambda h: (-h["score"], h["stem"]))
+                    else:
+                        # Only tail hits rounded to <= 0: floor below the smallest positive
+                        # FTS score so monotonic order is preserved without mixing families.
+                        pos = [h["score"] for h in out if h["score"] > 0]
+                        floor = round(min(0.001, min(pos)), 6) if pos else 0.001
+                        for h in out:
+                            if h["score"] <= 0:
+                                h["score"] = floor
                 if out:
                     return out
     except Exception:
         pass
-    qtok = _query_tokens(query)
     if not qtok:
         return []
-    scored = []
-    for s, r in cache.items():
-        if not isinstance(r, dict) or (project and r.get("project") != project):
-            continue
-        sc = _lex_overlap(qtok, r, s)
-        if sc:
-            scored.append((sc, s, r))
-    scored.sort(key=lambda x: (-x[0], x[1]))   # stem tie-break: stable across hash seeds
+    scored = _bm25_ranked(qtok, eligible_items)
     return [{"score": round(sc, 3), "ntype": r.get("ntype"), "project": r.get("project"),
              "title": r.get("title"), "stem": s, "description": r.get("desc", ""),
              "prevention": r.get("prevention", ""), "low_confidence": True}
@@ -255,46 +277,36 @@ def search_core(query: str, project: str | None = None, k: int = 10,
         if m._low_confidence(raw):
             mode = mode + " (low-confidence)"
     else:
-        # embedder pinged OK but the query embed failed → weak token-overlap ranking. Mark it
+        # embedder pinged OK but the query embed failed → IDF-weighted BM25 ranking. Mark it
         # low-confidence like every other lexical path - `low_conf` below is derived from this
         # string, so omitting it silently bypassed the abstention gate for programmatic callers
         # (code-review 2026-07, HIGH).
         mode = "lexical (Ollama/GPU busy) (low-confidence)"
         SEARCH_STATS["recall_degraded"] += 1
-        qtok = _query_tokens(query)
-        for s, r in cands:
-            sc = _lex_overlap(qtok, r, s)
-            if sc:
-                scored.append((sc, s, r))
+        scored = _bm25_ranked(_query_tokens(query), cands, score_pool=eligible)
     scored.sort(key=lambda x: (-x[0], x[1]))   # stem tie-break: stable across hash seeds
     # Mixed store: text-only notes (no vector - written while no embedder was up, #32)
     # never enter `cands`, so without this they'd be INVISIBLE to recall as soon as the
     # store holds ANY embedded note (audit 2026-06-18 CRIT - the all-text-only path above
-    # only fires when `cands` is empty). Supplement the ranking with their lexical
-    # (token-overlap) matches so they stay reachable; they rank after vector hits and
-    # carry low_confidence (lexical is a weaker signal than a confident semantic match).
+    # only fires when `cands` is empty). Supplement the ranking with their BM25 matches
+    # (IDF computed over the eligible corpus) so they stay reachable; they rank after
+    # vector hits and carry low_confidence.
     seen = {s for _, s, _ in scored}
-    qtok = _query_tokens(query)
-    text_extra = []
-    if qtok:
-        for s, r in cache.items():
-            if (not isinstance(r, dict) or r.get("vec") is not None or s in seen
-                    or (project and r.get("project") != project)):
-                continue
-            sc = _lex_overlap(qtok, r, s)
-            if sc:
-                text_extra.append((sc, s, r))
-    text_extra.sort(key=lambda x: (-x[0], x[1]))
+    text_only = [(s, r) for s, r in eligible
+                 if isinstance(r, dict) and r.get("vec") is None and s not in seen]
+    text_extra = _bm25_ranked(_query_tokens(query), text_only, score_pool=eligible)
     pool = max(k, m.RERANK_POOL) if (rerank or xrerank) else k
     # carry the abstention signal ON the results too - api.recall() drops `mode`, so a
     # programmatic caller (integrations, custom agents) otherwise can't tell these are
     # nearest-but-weak matches the hook would not auto-inject (audit 2026-06-18).
     low_conf = "low-confidence" in mode
     def _mk(sc, s, r, lc):
+        # Result-level invariant (R2): attributed assistant context always carries
+        # low_confidence=True, even on a confident hybrid query.
         return {"score": round(sc, 3), "ntype": r.get("ntype"),
                 "project": r.get("project"), "title": r.get("title"), "stem": s,
                 "description": r.get("desc", ""), "prevention": r.get("prevention", ""),
-                "low_confidence": lc}
+                "low_confidence": bool(lc or _evidence.is_hypothetical_entry(r))}
     # K8 layer 2 / F12 (xhigh review): fold BEFORE the `[:pool]` cut, over a window at least
     # 2*pool wide - folding after the cut can never see a sibling just outside it, and every
     # successful fold shrinks the list by one with nothing pulled in to replace it (fewer than
