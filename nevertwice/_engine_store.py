@@ -89,17 +89,19 @@ def _lock_gate_file() -> Path:
     return directory / ".lock.guard"
 
 
-def acquire_lock(timeout_s: float = 30) -> bool:
+def acquire_lock(timeout_s: float = 30, *, strict_io: bool = False) -> bool:
     try:
         VAULT.mkdir(parents=True, exist_ok=True)
     except OSError as e:
+        if strict_io:
+            raise
         log(f"vault lock: store unreachable ({type(e).__name__}: {e})")
         return False
     lock = _lock_file()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         with _LOCK_THREAD_GATE:
-            if _acquire_vault_lease(lock):
+            if _acquire_vault_lease(lock, strict_io=strict_io):
                 return True
         time.sleep(LOCK_RETRY_S)
     return False
@@ -115,16 +117,17 @@ def try_acquire_lock() -> bool:
         _LOCK_THREAD_GATE.release()
 
 
-def _acquire_vault_lease(lock: Path) -> bool:
+def _acquire_vault_lease(lock: Path, *, strict_io: bool = False) -> bool:
     """Attempt the cross-process gate while holding the thread gate."""
     acquired = False
     try:
-        with _store_state.FileGate(_lock_gate_file()):
+        with _store_state.FileGate(_lock_gate_file(), strict_io=strict_io):
             acquired = _acquire_gated_lock(lock)
-    except OSError:
+    except OSError as exc:
         # Gate cleanup can fail after the PID lock has been granted. Keep that
         # ownership visible so the caller releases the lock in its finally block.
-        pass
+        if strict_io and not acquired and not isinstance(exc, _store_state.GateBusy):
+            raise
     return acquired
 
 

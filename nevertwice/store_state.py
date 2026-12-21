@@ -201,6 +201,10 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_close_inherited_gate_fds)
 
 
+class GateBusy(OSError):
+    """Contention on the kernel lock, distinct from opening its file."""
+
+
 class FileGate:
     """Short kernel gate on a persistent path; never unlink the gate file.
 
@@ -208,8 +212,9 @@ class FileGate:
     not inherited across fork; Windows byte locks are released by handle close.
     A dead process therefore cannot leave a permanently held gate.
     """
-    def __init__(self, path: Path, timeout_s: float = 0):
+    def __init__(self, path: Path, timeout_s: float = 0, *, strict_io: bool = False):
         self.path, self.timeout_s, self.fd, self.pid = path, timeout_s, None, None
+        self.strict_io = strict_io
 
     def __enter__(self):
         fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
@@ -225,8 +230,15 @@ class FileGate:
                         import fcntl
                         fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
                     break
-                except OSError:
-                    if time.monotonic() >= deadline:
+                except OSError as exc:
+                    expired = time.monotonic() >= deadline
+                    if self.strict_io:
+                        import errno
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                            raise
+                        if expired:
+                            raise GateBusy(*exc.args) from exc
+                    if expired:
                         raise
                     time.sleep(min(0.01, max(0, deadline - time.monotonic())))
         except BaseException:

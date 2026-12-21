@@ -24,6 +24,8 @@ _FRAGMENT_FIELDS = {"role", "timestamp", "block_index", "part_index", "tool_use_
 USER_FRAGMENT_TITLE = "User source"
 TOOL_FRAGMENT_TITLE = "Successful tool observation"
 FRAGMENT_TYPE = "source"
+_EPISODE_RULE = "*.md -text"
+INITIAL_EPISODE_ATTRIBUTES = "# Preserve exact episodic evidence bytes on Git checkout.\n" + _EPISODE_RULE + "\n"
 
 
 def _digest(value: str) -> str:
@@ -102,17 +104,21 @@ def _read(path: Path) -> tuple[str, str, dict]:
         raise ValueError(f"Invalid episodic source {path.name}: {exc}") from exc
 
 
-def _write(vault: Path, stem: str, owner: str, entry: dict, source: str | None = None) -> str:
-    _validate(stem, owner, entry)
+def _ensure_episode_attributes(vault: Path) -> None:
     # Git's autocrlf can otherwise rewrite both metadata and evidence on checkout.
     # A directory-local rule preserves exact bytes without changing global Git
     # settings or disabling normal text diffs. Keep any existing custom rules.
     attributes = vault / "Episodes" / ".gitattributes"
     prior = attributes.read_text(encoding="utf-8") if attributes.exists() else ""
-    rule = "*.md -text"
-    if not prior.splitlines() or prior.splitlines()[-1] != rule:
-        store_state.write_atomic(attributes, (prior.rstrip("\r\n") + "\n" if prior else
-                                 "# Preserve exact episodic evidence bytes on Git checkout.\n") + rule + "\n")
+    if not prior:
+        store_state.write_atomic(attributes, INITIAL_EPISODE_ATTRIBUTES)
+    elif prior.splitlines()[-1] != _EPISODE_RULE:
+        store_state.write_atomic(attributes, prior.rstrip("\r\n") + "\n" + _EPISODE_RULE + "\n")
+
+
+def _write(vault: Path, stem: str, owner: str, entry: dict, source: str | None = None) -> str:
+    _validate(stem, owner, entry)
+    _ensure_episode_attributes(vault)
     source = source or f"Episodes/{owner}-{_digest(stem)[:16]}.md"
     path = vault / source
     fields = {k: v for k, v in entry.items() if k not in ("desc", "vec", "episode_source")}
@@ -144,7 +150,7 @@ def persist_source_fragments(vault: Path, session_id: str, project: str, fragmen
         raise ValueError("source fragment directory is redirected")
     planned = {}
     for fragment in fragments:
-        metadata = {key: fragment[key] for key in _FRAGMENT_FIELDS}
+        metadata = {key: fragment[key] for key in sorted(_FRAGMENT_FIELDS)}
         if "artifact" in fragment:
             metadata["artifact"] = fragment["artifact"]
         if session_note is not None:
@@ -164,15 +170,20 @@ def persist_source_fragments(vault: Path, session_id: str, project: str, fragmen
         entry = dict(ntype=FRAGMENT_TYPE, project=project, title=title, desc=text, prevention="",
                      source_fragment=metadata)
         _validate(stem, owner, entry)
-        if path.exists():
+        published = path.exists()
+        if published:
             existing_stem, existing_owner, existing = _read(path)
             if (existing_stem, existing_owner, {**existing, "ntype": FRAGMENT_TYPE}) != (stem, owner, entry):
                 raise ValueError("source fragment identity conflicts with existing evidence")
             entry = existing
-        planned[stem] = (entry, rel)
+        planned[stem] = (entry, rel, published)
     result = []
-    for stem, (entry, rel) in planned.items():
-        _write(vault, stem, owner, entry, rel)
+    for stem, (entry, rel, published) in planned.items():
+        if published:
+            # A validated source may have a different, equally valid wire format.
+            _ensure_episode_attributes(vault)
+        else:
+            _write(vault, stem, owner, entry, rel)
         result.append((stem, FRAGMENT_TYPE, project, entry["title"], entry["desc"], "", None,
                        {"episode_source": rel, "source_fragment": entry["source_fragment"]}))
     return result
