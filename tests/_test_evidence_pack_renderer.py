@@ -247,6 +247,91 @@ class EvidencePackRenderer(unittest.TestCase):
         self.assertIn("[S1 |", pack)
         self.assertIn("[S2 |", pack)
 
+    def test_rank_first_admission_prevents_low_rank_chunks_from_evicting_higher_rank_session(self):
+        rows = [
+            _ep("episode-2023-05-11-s1-0", "2023-05-11", "R1_MARKER " + "a" * 390, score=0.95),
+            _ep("episode-2023-10-30-s2-0", "2023-10-30", "R2_GOLD_MARKER " + "b" * 340, score=0.90),
+            _ep("episode-2023-05-11-s1-1", "2023-05-11", "R3_MARKER " + "c" * 400, score=0.80),
+            _ep("episode-2023-05-11-s1-2", "2023-05-11", "R4_MARKER " + "d" * 390, score=0.70),
+            _ep("episode-2023-05-11-s1-3", "2023-05-11", "R5_MARKER " + "e" * 400, score=0.60),
+        ]
+        pack = api.format_evidence_pack(rows, max_chars=2200, include_guidance=True)
+        self.assertLessEqual(len(pack), 2200)
+        self.assertIn("[S1 |", pack)
+        self.assertIn("[S2 |", pack)
+        self.assertIn("R1_MARKER", pack)
+        self.assertIn("R2_GOLD_MARKER", pack)
+        head = pack.splitlines()[0]
+        self.assertIn("2023-05-11 [S1]", head)
+        self.assertIn("2023-10-30 [S2]", head)
+
+    def test_oversized_single_session_admits_top_ranked_chunks_without_clipping_rank_one(self):
+        # CHUNK_0 is highest rank (#1) at ordinal 4; CHUNK_4 is lowest rank (#5) at ordinal 0.
+        rows = [
+            _ep("episode-2023-06-01-s1-4", "2023-06-01", "CHUNK_0 " + "x" * 640, score=0.99),
+            _ep("episode-2023-06-01-s1-3", "2023-06-01", "CHUNK_1 " + "y" * 640, score=0.90),
+            _ep("episode-2023-06-01-s1-2", "2023-06-01", "CHUNK_2 " + "z" * 640, score=0.80),
+            _ep("episode-2023-06-01-s1-1", "2023-06-01", "CHUNK_3 " + "w" * 640, score=0.70),
+            _ep("episode-2023-06-01-s1-0", "2023-06-01", "CHUNK_4 " + "v" * 640, score=0.60),
+        ]
+        pack = api.format_evidence_pack(rows, max_chars=2200, include_guidance=True)
+        self.assertLessEqual(len(pack), 2200)
+        self.assertIn("CHUNK_0 " + "x" * 640, pack)
+        self.assertIn("CHUNK_1 " + "y" * 640, pack)
+        self.assertNotIn("CHUNK_4", pack)
+
+    def test_context_of_child_is_dropped_when_anchor_not_admitted(self):
+        rows = [
+            _ep("episode-2023-05-11-s1-0", "2023-05-11", "ANCHOR_BIG " + "a" * 350, score=0.95),
+            _ep("episode-2023-05-11-s1-1", "2023-05-11", "CHILD_TINY", score=0.0,
+                context_of="episode-2023-05-11-s1-0"),
+            _ep("episode-2023-10-30-s2-0", "2023-10-30", "S2_SMALL", score=0.80),
+        ]
+        # Only enough room for S2_SMALL, not ANCHOR_BIG.
+        pack = api.format_evidence_pack(rows, max_chars=120, include_guidance=False)
+        self.assertLessEqual(len(pack), 120)
+        self.assertNotIn("CHILD_TINY", pack)
+        self.assertNotIn("ANCHOR_BIG", pack)
+        self.assertIn("S2_SMALL", pack)
+
+    def test_guidance_cannot_evict_rank_one_for_smaller_tail_row(self):
+        row0 = _ep("episode-2023-05-11-s1-0", "2023-05-11", "GOLD_TOP " + "a" * 200)
+        row1 = {"title": "Hi"}
+        pack = api.format_evidence_pack([row0, row1], max_chars=300, include_guidance=True)
+        self.assertLessEqual(len(pack), 300)
+        self.assertIn("GOLD_TOP", pack)
+
+    def test_short_same_session_hit_fits_inside_tight_headroom(self):
+        rows = [
+            _ep("episode-2023-05-11-s1-0", "2023-05-11", "A" * 100),
+            {"stem": "episode-2023-05-11-s1-1", "project": PROJECT, "description": "Agreed."},
+            _ep("episode-2023-08-01-s2-0", "2023-08-01", "B" * 200),
+        ]
+        pack = api.format_evidence_pack(rows, max_chars=200, include_guidance=False)
+        self.assertLessEqual(len(pack), 200)
+        self.assertIn("Agreed.", pack)
+
+    def test_canonical_position_order_preserved_under_truncation(self):
+        cap_a = hashlib.sha256(b"cap-trunc-a").hexdigest()
+        s_first = "episode-2026-10-13-t-9"
+        s_second = "episode-2026-10-13-t-0"
+        s_drop = "episode-2026-10-14-u-0"
+        rows = [
+            _ep(s_second, "2026-10-13", "SECOND_TURN " + "b" * 40, score=0.95),
+            _ep(s_first, "2026-10-13", "FIRST_TURN " + "a" * 40, score=0.90),
+            _ep(s_drop, "2026-10-14", "DROPPED_BIG " + "c" * 300, score=0.70),
+        ]
+        metadata = {
+            s_first: {"episode_context": {"capture": cap_a, "position": 0, "previous": None, "next": s_second}},
+            s_second: {"episode_context": {"capture": cap_a, "position": 1, "previous": s_first, "next": None}},
+        }
+        pack = evidence.format_evidence_pack(rows, max_chars=260, metadata=metadata)
+        self.assertLessEqual(len(pack), 260)
+        self.assertIn("FIRST_TURN", pack)
+        self.assertIn("SECOND_TURN", pack)
+        self.assertNotIn("DROPPED_BIG", pack)
+        self.assertLess(pack.index("FIRST_TURN"), pack.index("SECOND_TURN"))
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False).result

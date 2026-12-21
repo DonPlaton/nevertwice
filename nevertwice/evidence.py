@@ -269,82 +269,84 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
         return ""
     meta_map = metadata if isinstance(metadata, dict) else {}
 
-    # Assign each hit a stable group key (canonical capture -> context anchor ->
-    # episode session prefix + owner -> singleton item).
-    group_by_anchor: dict[str, str] = {}
-    group_order: list[str] = []
-    groups: dict[str, list[tuple[int, dict, dict | None, dict | None]]] = {}
-    for idx, hit in enumerate(rows):
-        if not isinstance(hit, dict):
-            continue
-        stem = str(hit.get("stem") or "")
-        meta_entry = meta_map.get(stem) if stem else None
-        proj = str(hit.get("project") or (meta_entry or {}).get("project") or "")
-        frame = _valid_episode_context(meta_entry)
-        prefix, _ord = _episode_stem_prefix_and_ordinal(stem)
-        owner = None
-        if isinstance(meta_entry, dict) and isinstance(meta_entry.get("episode_source"), str):
-            om = _SOURCE_OWNER_RE.search(meta_entry["episode_source"].replace("\\", "/"))
-            if om:
-                owner = om.group(1)
-        ctx_of = str(hit.get("context_of") or "")
-        if frame is not None:
-            gkey = f"cap:{proj}:{owner or ''}:{frame['capture']}"
-        elif ctx_of and ctx_of in group_by_anchor:
-            gkey = group_by_anchor[ctx_of]
-        elif prefix is not None:
-            gkey = f"ep:{proj}:{owner or ''}:{prefix}"
-        else:
-            gkey = f"item:{idx}:{stem}"
-        if stem:
-            group_by_anchor.setdefault(stem, gkey)
-        if gkey not in groups:
-            groups[gkey] = []
-            group_order.append(gkey)
-        groups[gkey].append((idx, hit, meta_entry, frame))
-
-    if not group_order:
+    valid_rows = [hit for hit in rows if isinstance(hit, dict)]
+    if not valid_rows:
         return ""
 
-    # Sort items inside each group and assemble group blocks (1-based labels [S1]..[Sn]).
-    rendered_groups: list[tuple[str, str | None, str]] = []
-    for gnum, gkey in enumerate(group_order, 1):
-        members = groups[gkey]
-        if all(frame is not None for _, _, _, frame in members):
-            ordered = sorted(members, key=lambda t: (t[3]["position"], t[0]))
-        elif all(
-            _episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[1] is not None
-            and not t[1].get("context_of")
-            for t in members
-        ) and len({
-            _episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[0]
-            for t in members
-        }) == 1:
-            ordered = sorted(
-                members,
-                key=lambda t: (_episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[1], t[0]),
-            )
-        else:
-            ordered = list(members)
+    def _render_subset(subset_rows: list[dict], with_guidance: bool) -> str:
+        # Assign each hit a stable group key (canonical capture -> context anchor ->
+        # episode session prefix + owner -> singleton item).
+        group_by_anchor: dict[str, str] = {}
+        group_order: list[str] = []
+        groups: dict[str, list[tuple[int, dict, dict | None, dict | None]]] = {}
+        for idx, hit in enumerate(subset_rows):
+            stem = str(hit.get("stem") or "")
+            meta_entry = meta_map.get(stem) if stem else None
+            proj = str(hit.get("project") or (meta_entry or {}).get("project") or "")
+            frame = _valid_episode_context(meta_entry)
+            prefix, _ord = _episode_stem_prefix_and_ordinal(stem)
+            owner = None
+            if isinstance(meta_entry, dict) and isinstance(meta_entry.get("episode_source"), str):
+                om = _SOURCE_OWNER_RE.search(meta_entry["episode_source"].replace("\\", "/"))
+                if om:
+                    owner = om.group(1)
+            ctx_of = str(hit.get("context_of") or "")
+            if frame is not None:
+                gkey = f"cap:{proj}:{owner or ''}:{frame['capture']}"
+            elif ctx_of and ctx_of in group_by_anchor:
+                gkey = group_by_anchor[ctx_of]
+            elif prefix is not None:
+                gkey = f"ep:{proj}:{owner or ''}:{prefix}"
+            else:
+                gkey = f"item:{idx}:{stem}"
+            if stem:
+                group_by_anchor.setdefault(stem, gkey)
+            if gkey not in groups:
+                groups[gkey] = []
+                group_order.append(gkey)
+            groups[gkey].append((idx, hit, meta_entry, frame))
 
-        dates = sorted({d for _, h, me, _ in ordered if (d := _statement_date(h, me))})
-        date_label = dates[0] if len(dates) == 1 else (
-            f"{dates[0]}..{dates[-1]}" if dates else "unknown")
-        sort_date = dates[0] if dates else None
-        label = f"S{gnum}"
-        header = f"[{label} | Statement date: {date_label}]"
-        body = "\n".join(_format_pack_item(h) for _, h, _, _ in ordered)
-        block = f"{header}\n{body}" if body else header
-        rendered_groups.append((label, sort_date, block))
+        if not group_order:
+            return ""
 
-    def _assemble(admitted: list[tuple[str, str | None, str]], with_guidance: bool) -> str:
+        # Sort items inside each group and assemble group blocks (1-based labels [S1]..[Sn]).
+        rendered_groups: list[tuple[str, str | None, str]] = []
+        for gnum, gkey in enumerate(group_order, 1):
+            members = groups[gkey]
+            if all(frame is not None for _, _, _, frame in members):
+                ordered = sorted(members, key=lambda t: (t[3]["position"], t[0]))
+            elif all(
+                _episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[1] is not None
+                and not t[1].get("context_of")
+                for t in members
+            ) and len({
+                _episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[0]
+                for t in members
+            }) == 1:
+                ordered = sorted(
+                    members,
+                    key=lambda t: (_episode_stem_prefix_and_ordinal(str(t[1].get("stem") or ""))[1], t[0]),
+                )
+            else:
+                ordered = list(members)
+
+            dates = sorted({d for _, h, me, _ in ordered if (d := _statement_date(h, me))})
+            date_label = dates[0] if len(dates) == 1 else (
+                f"{dates[0]}..{dates[-1]}" if dates else "unknown")
+            sort_date = dates[0] if dates else None
+            label = f"S{gnum}"
+            header = f"[{label} | Statement date: {date_label}]"
+            body = "\n".join(_format_pack_item(h) for _, h, _, _ in ordered)
+            block = f"{header}\n{body}" if body else header
+            rendered_groups.append((label, sort_date, block))
+
         parts: list[str] = []
-        if len(admitted) >= 2 and any(d is not None for _, d, _ in admitted):
+        if len(rendered_groups) >= 2 and any(d is not None for _, d, _ in rendered_groups):
             dated = sorted(
-                [(d, lbl) for lbl, d, _ in admitted if d is not None],
+                [(d, lbl) for lbl, d, _ in rendered_groups if d is not None],
                 key=lambda pair: (pair[0], int(pair[1][1:])),
             )
-            undated = [f"[{lbl}]" for lbl, d, _ in admitted if d is None]
+            undated = [f"[{lbl}]" for lbl, d, _ in rendered_groups if d is None]
             nav = " \u2192 ".join(f"{d} [{lbl}]" for d, lbl in dated)
             line = f"Evidence dates, oldest \u2192 newest (statement date, not event date): {nav}"
             if undated:
@@ -352,39 +354,51 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
             parts.append(line)
         if with_guidance:
             parts.append(_PACK_GUIDANCE)
-        parts.extend(blk for _, _, blk in admitted)
+        parts.extend(blk for _, _, blk in rendered_groups)
         return "\n\n".join(parts)
 
     if max_chars is None:
-        return _assemble(rendered_groups, include_guidance)
+        return _render_subset(valid_rows, include_guidance)
 
-    full = _assemble(rendered_groups, include_guidance)
+    full = _render_subset(valid_rows, include_guidance)
     if len(full) <= max_chars:
         return full
 
-    # Admit as many complete groups as fit; drop optional guidance only if zero groups fit with it.
-    admitted: list[tuple[str, str | None, str]] = []
-    for item in rendered_groups:
-        candidate = _assemble(admitted + [item], include_guidance)
-        if len(candidate) <= max_chars:
-            admitted.append(item)
-        else:
-            break
-    if admitted:
-        return _assemble(admitted, include_guidance)
+    # Admit strictly by relevance rank first, re-rendering rel_sess only over admitted hits
+    # so lower-ranked chunks can never bloat an earlier session and evict a higher-ranked hit.
+    def _admit_by_rank(with_guidance: bool) -> tuple[str, bool]:
+        admitted: list[dict] = []
+        admitted_stems: set[str] = set()
+        admitted_first = False
+        best = ""
+        for idx, row in enumerate(valid_rows):
+            ctx_of = str(row.get("context_of") or "")
+            if ctx_of and ctx_of not in admitted_stems:
+                continue
+            cand = _render_subset(admitted + [row], with_guidance)
+            if len(cand) <= max_chars:
+                admitted.append(row)
+                stem = str(row.get("stem") or "")
+                if stem:
+                    admitted_stems.add(stem)
+                if idx == 0:
+                    admitted_first = True
+                best = cand
+        return best, admitted_first
+
+    best_g, first_g = _admit_by_rank(include_guidance)
+    if best_g and (first_g or not include_guidance):
+        return best_g
 
     if include_guidance:
-        for item in rendered_groups:
-            candidate = _assemble(admitted + [item], False)
-            if len(candidate) <= max_chars:
-                admitted.append(item)
-            else:
-                break
-        if admitted:
-            return _assemble(admitted, False)
+        best_ng, first_ng = _admit_by_rank(False)
+        if first_ng or (best_ng and not best_g):
+            return best_ng
+        if best_g:
+            return best_g
 
-    # Even the top group alone exceeds max_chars: clip cleanly inside the cap.
-    first_only = rendered_groups[0][2]
+    # Even the top hit alone exceeds max_chars: clip cleanly inside the cap.
+    first_only = _render_subset([valid_rows[0]], False)
     if max_chars <= 3:
         return first_only[:max_chars]
     return first_only[:max_chars - 3].rstrip() + "..."
