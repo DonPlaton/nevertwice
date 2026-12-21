@@ -456,9 +456,10 @@ def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = Fal
                 "detail": f"{len(present)} derived artifact(s) would be rebuilt; the notes "
                           f"are never touched"}
 
+    has_expensive = any((vault / name).exists() for name in EXPENSIVE)
     _ix = m._sibling("index_sqlite")
     try:
-        _emb = m._sibling("embed_index") if include_embeddings else None
+        _emb = m._sibling("embed_index") if (include_embeddings or not has_expensive) else None
     except Exception as exc:                 # noqa: BLE001 - preserve the CLI failure report
         return {"ok": False, "dry_run": False, "vault": vault_label,
                 "removed": [], "rebuilt": [f"embeddings FAILED: {type(exc).__name__}"],
@@ -487,6 +488,17 @@ def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = Fal
                         "preserved": [n for n in PRESERVED if (vault / n).exists()],
                         "skipped": skipped, "digest": digest(vault),
                         "detail": "embedding rebuild failed"}
+        elif not has_expensive and not m.load_embed_cache():
+            _ep = m._sibling("episodic_store")
+            has_canonical = bool(m._iter_all_notes()) or (
+                _ep is not None and bool(_ep.load(vault))
+            )
+            if has_canonical:
+                try:
+                    _emb._run_embed(False, text_only=True)
+                    rebuilt.append("text-only cache")
+                except Exception as exc:     # noqa: BLE001 - report, never abort the rest
+                    rebuilt.append(f"text-only cache FAILED: {type(exc).__name__}")
 
         removed = []
         for name in targets:

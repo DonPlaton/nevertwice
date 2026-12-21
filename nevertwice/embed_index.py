@@ -6,9 +6,10 @@ note text (title + description + prevention) alongside each vector so lexical
 fallback and fact injection work without re-reading files, and records the
 prefix mode in .embeddings_meta.json so the query side always matches (audit H2).
 
-    python embed_index.py            # incremental - only notes not yet cached
-    python embed_index.py --rebuild  # from scratch (use after changing the model
-                                     #   or to upgrade a legacy unprefixed cache)
+    python embed_index.py              # incremental - only notes not yet cached
+    python embed_index.py --rebuild    # from scratch (use after changing the model
+                                       #   or to upgrade a legacy unprefixed cache)
+    python embed_index.py --text-only  # offline: index Markdown/Episodes without any embedder
 """
 import json
 import sys
@@ -38,7 +39,10 @@ def note_fields(p: Path) -> tuple[str, str, str]:
 
 
 def main():
-    if not m.embedder_available():
+    text_only = "--text-only" in sys.argv
+    rebuild = "--rebuild" in sys.argv
+    force = "--force" in sys.argv
+    if not text_only and not m.embedder_available():
         if m.EMBED_PROVIDER == "ollama":
             print("[embed_index] Ollama unreachable - aborting", file=sys.stderr)
         else:
@@ -46,7 +50,6 @@ def main():
                   f"({m._EMBED_KEY_ENV.get(m.EMBED_PROVIDER, '?')}) - set it or "
                   "NEVERTWICE_EMBED_PROVIDER=ollama", file=sys.stderr)
         sys.exit(1)
-    rebuild = "--rebuild" in sys.argv
     # single-writer lock around the whole cache read-modify-write, matching
     # consolidate_memory.py --apply (which locks the SAME .embeddings_cache.json). Without it
     # the two racing on one vault corrupted the cache: embed_index finished on a stale pre-merge
@@ -59,12 +62,12 @@ def main():
     try:
         # Validate the generation we own: a preceding writer may have changed
         # provider/model while this process waited for the same vault lock.
-        if not rebuild and not m.embed_cache_usable():
+        if not text_only and not rebuild and not m.embed_cache_usable():
             print(f"[embed_index] embedder changed to {m.embed_signature()} - forcing "
                   "--rebuild (old vectors are in a different space)", file=sys.stderr)
             rebuild = True
         try:
-            _run_embed(rebuild)
+            _run_embed(rebuild, text_only=text_only, force=force)
         except m.CacheWriteUnavailable as exc:
             print(f"[embed_index] {exc}", file=sys.stderr)
             sys.exit(3)
@@ -89,10 +92,15 @@ def _checkpoint(cache: dict, rebuild: bool, stage_fp: Path) -> None:
             raise m.CacheWriteUnavailable("Search cache update is incomplete; preserve memory files and inspect storage.")
 
 
-def _run_embed(rebuild: bool):
+def _run_embed(rebuild: bool, *, text_only: bool = False, force: bool = False):
     old_cache = m.load_embed_cache()
     if not m._cache_generation_safe():
         raise m.CacheWriteUnavailable("Search cache is incomplete; preserve memory files and inspect storage.")
+    if (text_only and rebuild and not force
+            and any(isinstance(v, dict) and v.get("vec") for v in old_cache.values())):
+        raise m.CacheWriteUnavailable(
+            "Refusing --text-only --rebuild while cached vectors exist; "
+            "drop --rebuild to preserve them or pass --force.")
     # Validate canonical evidence and export legacy cache-only episodes BEFORE
     # staging a new generation. Invalid sources/write failures leave live indexes
     # intact. A source deliberately deleted by its owner is never resurrected.
@@ -149,6 +157,17 @@ def _run_embed(rebuild: bool):
             # note's count depended on which path last touched it (review 2026-08 R2).
             recur = m._coerce_recurrence(fm.get("recurrence")
                                          or (cache.get(stem) or {}).get("recurrence", 1))
+            if text_only:
+                entry = {"ntype": ntype, "project": project, "title": title,
+                         "desc": desc, "prevention": prevention,
+                         "resolved": resolved, "recurrence": recur}
+                if in_archive:
+                    entry["archived"] = True
+                if conf is not None:
+                    entry["confidence"] = conf
+                cache[stem] = entry
+                added += 1
+                continue
             # project gates the cloud embedder: a local-only project is never shipped
             # to a cloud provider (audit 2026-06-18) - it stays text-only/lexical here
             vec = m.embed_text(f"{title}\n{desc}\n{prevention}".strip(), kind=kind, project=project)
@@ -197,6 +216,10 @@ def _run_embed(rebuild: bool):
             skipped += 1
             continue
         entry = dict(source_entry)
+        if text_only:
+            cache[stem] = entry
+            added += 1
+            continue
         text = f"{entry['title']}\n{entry['desc']}\n{entry['prevention']}".strip()
         vec = m.embed_text(text, kind=kind, project=entry["project"])
         if vec:
@@ -208,7 +231,7 @@ def _run_embed(rebuild: bool):
         cache[stem] = entry
         if vec and added % 25 == 0:
             _checkpoint(cache, rebuild, stage_fp)
-    if rebuild and failed and failed >= added:
+    if not text_only and rebuild and failed and failed >= added:
         # The embedder died mid-rebuild: swapping in a mostly-empty cache would make
         # every unreached note invisible to retrieval AND rebuild SQLite from the
         # shrunken set (review 2026-08 B8). Keep the previous generation; the staging
@@ -234,16 +257,21 @@ def _run_embed(rebuild: bool):
         stage_fp.unlink(missing_ok=True)
     except OSError:
         pass
-    meta = m.load_embed_meta()
-    meta["model"] = m.embed_signature()
-    meta["prefixed"] = prefixed
-    if m.save_embed_meta(meta) is False:
-        raise m.CacheWriteUnavailable("Search cache metadata was not saved; inspect the storage before retrying.")
+    if not text_only:
+        meta = m.load_embed_meta()
+        meta["model"] = m.embed_signature()
+        meta["prefixed"] = prefixed
+        if m.save_embed_meta(meta) is False:
+            raise m.CacheWriteUnavailable("Search cache metadata was not saved; inspect the storage before retrying.")
     # rebuild the SQLite scale index so the retrieval hot path reflects the
     # refreshed cache (audit C2/C3) - derived & rebuildable, failures are ignored
     m.rebuild_scale_index()
-    print(f"[embed_index] done: +{added} new, {skipped} cached, {failed} failed, "
-          f"{len(cache)} total (prefixed={prefixed})", file=sys.stderr)
+    if text_only:
+        print(f"[embed_index] done (text-only): +{added} indexed, {skipped} cached with vectors, "
+              f"{len(cache)} total", file=sys.stderr)
+    else:
+        print(f"[embed_index] done: +{added} new, {skipped} cached, {failed} failed, "
+              f"{len(cache)} total (prefixed={prefixed})", file=sys.stderr)
 
 
 if __name__ == "__main__":
