@@ -151,6 +151,7 @@ _FRAME_DATE_RE = re.compile(r"\A\[Date:\s*(\d{4}-\d{2}-\d{2})(?:\s*\|[^\]]*)?\]"
 _EPISODE_STEM_DATE_RE = re.compile(r"\Aepisode-(\d{4}-\d{2}-\d{2})-")
 _TYPED_STEM_DATE_RE = re.compile(r"\A(\d{4}-\d{2}-\d{2})-")
 _CAPTURE_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_EPISODE_STEM_RE = re.compile(r"\Aepisode-[A-Za-z0-9_-]+\Z")
 _SOURCE_OWNER_RE = re.compile(r"(?:^|/)([0-9a-f]{32})-[0-9a-f]{16}\.md\Z")
 _PACK_GUIDANCE = (
     "For state questions, compare dated statements about the same subject and property; "
@@ -180,6 +181,9 @@ def _valid_episode_context(meta_entry: dict | None) -> dict | None:
             or not isinstance(frame.get("capture"), str)
             or not _CAPTURE_HEX_RE.fullmatch(frame["capture"])
             or type(frame.get("position")) is not int or frame["position"] < 0):
+        return None
+    if any(target is not None and (not isinstance(target, str) or not _EPISODE_STEM_RE.fullmatch(target))
+           for target in (frame["previous"], frame["next"])):
         return None
     return frame
 
@@ -275,6 +279,7 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
             continue
         stem = str(hit.get("stem") or "")
         meta_entry = meta_map.get(stem) if stem else None
+        proj = str(hit.get("project") or (meta_entry or {}).get("project") or "")
         frame = _valid_episode_context(meta_entry)
         prefix, _ord = _episode_stem_prefix_and_ordinal(stem)
         owner = None
@@ -284,11 +289,11 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
                 owner = om.group(1)
         ctx_of = str(hit.get("context_of") or "")
         if frame is not None:
-            gkey = f"cap:{frame['capture']}"
+            gkey = f"cap:{proj}:{owner or ''}:{frame['capture']}"
         elif ctx_of and ctx_of in group_by_anchor:
             gkey = group_by_anchor[ctx_of]
         elif prefix is not None:
-            gkey = f"ep:{owner or ''}:{prefix}"
+            gkey = f"ep:{proj}:{owner or ''}:{prefix}"
         else:
             gkey = f"item:{idx}:{stem}"
         if stem:
@@ -357,7 +362,7 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
     if len(full) <= max_chars:
         return full
 
-    # Try dropping guidance only if it lets more complete groups fit.
+    # Admit as many complete groups as fit; drop optional guidance only if zero groups fit with it.
     admitted: list[tuple[str, str | None, str]] = []
     for item in rendered_groups:
         candidate = _assemble(admitted + [item], include_guidance)

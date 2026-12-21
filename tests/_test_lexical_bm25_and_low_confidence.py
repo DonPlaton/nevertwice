@@ -185,6 +185,97 @@ class LexicalBM25AndLowConfidence(unittest.TestCase):
         self.assertGreaterEqual(mixed[0]["score"], mixed[1]["score"],
                                 f"tail floor inverted FTS score order: {mixed}")
 
+    def test_fts_all_nonpositive_falls_back_to_full_bm25_corpus(self):
+        s_stale = f"2026-05-01-{PROJECT}-pattern-stale"
+        s_weak = f"2026-05-02-{PROJECT}-pattern-weak"
+        s_best = f"2026-05-03-{PROJECT}-pattern-best"
+        cache = {
+            s_stale: {"ntype": "pattern", "project": PROJECT, "title": "Stale entry",
+                      "desc": "unrelated filler text", "prevention": "", "recurrence": 1},
+            s_weak: {"ntype": "pattern", "project": PROJECT, "title": "Weak match",
+                     "desc": "quartzfilter mentioned once with lots of extra common words " + "padding " * 20,
+                     "prevention": "", "recurrence": 1},
+            s_best: {"ntype": "pattern", "project": PROJECT, "title": "Best match",
+                     "desc": "quartzfilter calibration spec", "prevention": "", "recurrence": 1},
+        }
+        m.save_embed_cache(cache)
+
+        class _FakeDegenerateFTS:
+            @staticmethod
+            def search(query, project, k):
+                return ([
+                    {"score": -0.1, "stem": s_stale, "project": PROJECT, "ntype": "pattern",
+                     "title": "Stale entry", "description": "unrelated filler text", "prevention": ""},
+                    {"score": 0.0, "stem": s_weak, "project": PROJECT, "ntype": "pattern",
+                     "title": "Weak match", "description": cache[s_weak]["desc"], "prevention": ""},
+                ], "lexical(fts)")
+
+        with patch.object(m, "_scale_index", return_value=_FakeDegenerateFTS()):
+            hits, _ = search.search_core("quartzfilter", PROJECT, k=2,
+                                         rerank=False, xrerank=False)
+        self.assertEqual([h["stem"] for h in hits], [s_best, s_weak], repr(hits))
+        self.assertTrue(all(h["score"] > 0 and h["low_confidence"] is True for h in hits), repr(hits))
+
+        # When BM25 itself finds no matching terms, keep a strictly positive floor.
+        class _FakeNoBm25FTS:
+            @staticmethod
+            def search(query, project, k):
+                return ([
+                    {"score": -0.5, "stem": s_stale, "project": PROJECT, "ntype": "pattern",
+                     "title": "Stale entry", "description": "unrelated filler text", "prevention": ""},
+                ], "lexical(fts)")
+
+        with patch.object(m, "_scale_index", return_value=_FakeNoBm25FTS()):
+            fallback, _ = search.search_core("nonmatchingterm", PROJECT, k=2,
+                                             rerank=False, xrerank=False)
+        self.assertEqual(len(fallback), 1)
+        self.assertGreater(fallback[0]["score"], 0)
+        self.assertIs(fallback[0]["low_confidence"], True)
+
+    def test_fts_mixed_floor_strictly_below_min_positive_and_sql_tiebreak_deterministic(self):
+        s_pos = m.write_typed_note(
+            "Patterns", {"title": "Alpha pos", "description": "alpha signal one"},
+            PROJECT, DAY, [], "pattern")
+        s_zero = m.write_typed_note(
+            "Patterns", {"title": "Alpha zero", "description": "alpha signal two"},
+            PROJECT, DAY, [], "pattern")
+        m.register_note_text([
+            (s_pos, "pattern", PROJECT, "Alpha pos", "alpha signal one", ""),
+            (s_zero, "pattern", PROJECT, "Alpha zero", "alpha signal two", ""),
+        ])
+
+        class _FakeMixedTinyFTS:
+            @staticmethod
+            def search(query, project, k):
+                return ([
+                    {"score": 0.001, "stem": s_pos, "project": PROJECT, "ntype": "pattern",
+                     "title": "Alpha pos", "description": "alpha signal one", "prevention": ""},
+                    {"score": 0.0, "stem": s_zero, "project": PROJECT, "ntype": "pattern",
+                     "title": "Alpha zero", "description": "alpha signal two", "prevention": ""},
+                ], "lexical(fts)")
+
+        with patch.object(m, "_scale_index", return_value=_FakeMixedTinyFTS()):
+            hits, _ = search.search_core("alpha", PROJECT, k=5, rerank=False, xrerank=False)
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0]["stem"], s_pos)
+        self.assertEqual(hits[1]["stem"], s_zero)
+        self.assertEqual(hits[0]["score"], 0.001)
+        self.assertGreater(hits[1]["score"], 0)
+        self.assertLess(hits[1]["score"], hits[0]["score"],
+                        f"zero-score tail tied with min positive FTS score: {hits}")
+
+        # Real SQLite FTS5 tie-break must be deterministic ascending stem order.
+        self.vault = make_sandbox(m, offline=True)
+        s_zeta = f"2026-05-02-{PROJECT}-pattern-zeta"
+        s_alpha = f"2026-05-01-{PROJECT}-pattern-alpha"
+        m.register_note_text([
+            (s_zeta, "pattern", PROJECT, "Tie note", "identicaltiekey", ""),
+            (s_alpha, "pattern", PROJECT, "Tie note", "identicaltiekey", ""),
+        ])
+        sql_hits, mode = index_sqlite.search("identicaltiekey", PROJECT, 2)
+        self.assertIn("lexical", mode)
+        self.assertEqual([h["stem"] for h in sql_hits], [s_alpha, s_zeta])
+
     # ── R2: True-hybrid assistant low_confidence invariant ──────────────────
 
     def _seed_true_hybrid(self, *, assistant_only: bool = False):

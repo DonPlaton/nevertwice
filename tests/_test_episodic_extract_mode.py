@@ -332,6 +332,36 @@ class EpisodicExtractMode(unittest.TestCase):
         self.assertEqual(search._ep_sess_key(stem), "episode-unknown-s")
         self.assertEqual(m._ep_sess_key(stem), "episode-unknown-s")
 
+    def test_invalid_calendar_header_date_falls_back_to_unknown_without_dropping_chunks(self):
+        text = "Conversation from 2023-02-30:\nuser: Remember the brass valve."
+        res = api.capture_session(text, project=PROJECT, session_id="ep-bad-cal-date", date=None)
+        self.assertTrue(res["stored"])
+        sources = episodic_store.load(self.vault)
+        self.assertEqual(len(sources), 1)
+        stem, row = next(iter(sources.items()))
+        self.assertTrue(stem.startswith("episode-unknown-"), stem)
+        self.assertIn("[Date: unknown | Speaker: user]", row["desc"])
+        self.assertIn("brass valve", row["desc"])
+        self.assertNotIn("2023-02-30", row["desc"])
+
+    def test_process_session_rejects_contradictory_config_before_marking_untracked_or_empty(self):
+        with patch.dict(os.environ, {"NEVERTWICE_EXTRACT_MODE": "episodic",
+                                     "NEVERTWICE_EPISODIC_INDEX": "0"}):
+            db = {}
+            with patch.object(m, "is_tracked_project", return_value=False):
+                with self.assertRaises(ValueError):
+                    m.process_session("bad-untracked", "/tmp/not-a-project", "", "ingest", db,
+                                      transcript_text="user: hi")
+            self.assertNotIn("bad-untracked", db)
+            self.assertNotIn("bad-untracked", m.load_processed())
+
+            db2 = {}
+            with self.assertRaises(ValueError):
+                m.process_session("bad-empty", str(ROOT), "", "ingest", db2,
+                                  transcript_text="   ", project_override=PROJECT)
+            self.assertNotIn("bad-empty", db2)
+            self.assertNotIn("bad-empty", m.load_processed())
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False).result

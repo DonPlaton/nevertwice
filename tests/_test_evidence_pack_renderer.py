@@ -201,6 +201,52 @@ class EvidencePackRenderer(unittest.TestCase):
         # Tool registry stays at exact 13 tools.
         self.assertEqual(len(mcp_server.TOOLS), 13)
 
+    def test_pack_surfaces_handle_cache_read_unavailable_cleanly(self):
+        make_sandbox(m, offline=True)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {"NEVERTWICE_TELEMETRY_READONLY": "1"}))
+        ep_hit = _ep("episode-2023-05-11-s1-0", "2023-05-11", "Saved fact.")
+
+        with patch.object(search, "search_core", return_value=([ep_hit], "hybrid")), \
+                patch.object(m, "load_embed_cache", side_effect=m.CacheReadUnavailable("locked")):
+            out_cli, err_cli = io.StringIO(), io.StringIO()
+            with patch.object(sys, "argv", ["memory_search.py", "fact", PROJECT, "--pack"]), \
+                    redirect_stdout(out_cli), \
+                    patch.object(sys, "stderr", err_cli):
+                with self.assertRaises(SystemExit) as cm:
+                    search.main()
+            self.assertEqual(cm.exception.code, 75)
+            self.assertIn("Memory cache temporarily unavailable", err_cli.getvalue())
+
+            text, is_err = mcp_server._tool_memory_search(
+                {"query": "fact", "project": PROJECT, "evidence_pack": True})
+            self.assertTrue(is_err)
+            self.assertEqual(text, mcp_server._CACHE_UNAVAILABLE_MESSAGE)
+
+    def test_episode_context_rejects_malformed_links_and_isolates_projects(self):
+        cap = hashlib.sha256(b"shared-capture").hexdigest()
+        bad_next = {"episode_context": {"capture": cap, "position": 0,
+                                        "previous": None, "next": "../escape"}}
+        bad_prev = {"episode_context": {"capture": cap, "position": 0,
+                                        "previous": 123, "next": None}}
+        self.assertIsNone(evidence._valid_episode_context(bad_next))
+        self.assertIsNone(evidence._valid_episode_context(bad_prev))
+
+        s_a = "episode-2026-10-13-proja-0"
+        s_b = "episode-2026-10-13-projb-0"
+        row_a = {**_ep(s_a, "2026-10-13", "Project A note.", score=0.9), "project": "proj_a"}
+        row_b = {**_ep(s_b, "2026-10-13", "Project B note.", score=0.8), "project": "proj_b"}
+        metadata = {
+            s_a: {"project": "proj_a",
+                  "episode_context": {"capture": cap, "position": 0, "previous": None, "next": None}},
+            s_b: {"project": "proj_b",
+                  "episode_context": {"capture": cap, "position": 1, "previous": None, "next": None}},
+        }
+        pack = evidence.format_evidence_pack([row_a, row_b], metadata=metadata)
+        self.assertIn("[S1 |", pack)
+        self.assertIn("[S2 |", pack)
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False).result

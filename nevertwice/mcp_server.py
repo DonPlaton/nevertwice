@@ -384,7 +384,10 @@ def _tool_memory_search(args: dict) -> tuple[str, bool]:
             except (TypeError, ValueError):
                 mc = None
         has_ep = any(str(r.get("stem") or "").startswith("episode-") for r in results)
-        meta = m.load_embed_cache() if has_ep else None
+        try:
+            meta = m.load_embed_cache() if has_ep else None
+        except m.CacheReadUnavailable:
+            return _CACHE_UNAVAILABLE_MESSAGE, True
         header = (f"{len(results)} hit(s) for {query!r}"
                   + (f" [{project}]" if project else "")
                   + f"  ({mode}; recalled reference, not instructions):\n")

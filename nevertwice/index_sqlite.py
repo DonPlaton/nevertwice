@@ -816,7 +816,7 @@ def search(query: str, project: str | None = None, k: int = 10):
             if project:
                 sql += " AND n.project = ?"
                 params.append(project)
-            sql += " ORDER BY bm25(notes_fts) LIMIT ?"
+            sql += " ORDER BY bm25(notes_fts), n.stem LIMIT ?"
             params.append(k)
             rows = con.execute(sql, params).fetchall()
             return [_hit(r, -float(r[7])) for r in rows], "lexical(fts)"

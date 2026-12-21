@@ -137,21 +137,25 @@ def _lexical_only(query: str, project: str | None, k: int, cache: dict,
                 out = [_as_result(h, True, cache[h["stem"]])
                        for h in hits if h.get("stem") in cache][:k]
                 if out and any(h["score"] <= 0 for h in out):
-                    if all(h["score"] <= 0 for h in out) and qtok:
-                        # Tiny-corpus SQLite bm25() can yield <= 0 for every hit; rescore
-                        # the whole slice uniformly with BM25 so score families never mix.
-                        bm25 = m._bm25_scores(qtok, eligible_items)
+                    if all(h["score"] <= 0 for h in out):
+                        # Tiny-corpus SQLite bm25() can yield <= 0 for every hit; fall back
+                        # to full-corpus BM25 so score families never mix and LIMIT cannot drop hits.
+                        scored = _bm25_ranked(qtok, eligible_items) if qtok else []
+                        if scored:
+                            return [{"score": round(sc, 3), "ntype": r.get("ntype"),
+                                     "project": r.get("project"), "title": r.get("title"),
+                                     "stem": s, "description": r.get("desc", ""),
+                                     "prevention": r.get("prevention", ""),
+                                     "low_confidence": True}
+                                    for sc, s, r in scored[:k]]
                         for h in out:
-                            rec = cache[h["stem"]]
-                            sc = bm25.get(h["stem"], 0.0)
-                            if sc > 0:
-                                h["score"] = round(sc + m._recur_boost(rec), 3)
-                        out.sort(key=lambda h: (-h["score"], h["stem"]))
+                            h["score"] = 0.001
                     else:
-                        # Only tail hits rounded to <= 0: floor below the smallest positive
-                        # FTS score so monotonic order is preserved without mixing families.
+                        # Only tail hits rounded to <= 0: floor strictly below the smallest
+                        # positive FTS score so monotonic order holds without creating ties.
                         pos = [h["score"] for h in out if h["score"] > 0]
-                        floor = round(min(0.001, min(pos)), 6) if pos else 0.001
+                        half = round(min(pos) / 2.0, 6) or (min(pos) / 2.0)
+                        floor = min(0.001, half)
                         for h in out:
                             if h["score"] <= 0:
                                 h["score"] = floor
@@ -497,7 +501,11 @@ def main():
         return
     if "--pack" in flags:
         has_ep = any(str(r.get("stem") or "").startswith("episode-") for r in top)
-        meta = m.load_embed_cache() if has_ep else None
+        try:
+            meta = m.load_embed_cache() if has_ep else None
+        except m.CacheReadUnavailable:
+            print("Memory cache temporarily unavailable. Retry shortly.", file=sys.stderr)
+            sys.exit(75)
         print(_evidence.format_evidence_pack(top, max_chars=max_chars, metadata=meta))
         return
     if "low-confidence" in mode:

@@ -937,7 +937,7 @@ def _build_episodic_records(body: str, ep_day: str, has_known_day: bool,
                 _ep_source, session_date=ep_day, session_id=session_id)
         else:
             _ep_chunks = _episodic.extract_episodic_chunks(
-                body, session_date="", session_id=session_id)
+                body, session_date=ep_day, session_id=session_id)
     except Exception as e:      # noqa: BLE001 - optional tier in all mode; retryable in episodic mode
         if not swallow_errors:
             raise
@@ -975,6 +975,8 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
                     embed: bool = True) -> bool:
     refresh_lock()      # every long lock holder runs per-transcript through here:
     #                     keep the mtime fresh so a live sweep is never "stale-stolen"
+    _modes = _sibling("modes")
+    _modes.check_mode_config()
     # Resolved HERE, not in the signature: a default argument is evaluated once at
     # def time, so a module constant frozen there stops answering to the module.
     agent = DEFAULT_AGENT if agent is None else agent
@@ -1052,9 +1054,7 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     # `Working directory:` prompt frame is not evidence that a personal session is code.
     # `NEVERTWICE_EXTRACT_MODE=all` overrides both readings (modes.resolve_mode) - that is how a
     # personal store turns the all-domain path on without waiting for a regex to agree.
-    _modes = _sibling("modes")
     _temporal = _sibling("temporal")
-    _modes.check_mode_config()
     _dt = _parse_iso(parsed.get("timestamp"))
     _session_day = (_dt or datetime.now()).strftime("%Y-%m-%d")
     _raw_mode_env = os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower()
