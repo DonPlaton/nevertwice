@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -72,14 +71,7 @@ check("retry returns identical metadata", saved_again[0][7]["source_fragment"] =
 # is NOT rewritten on retry (published validated source stays untouched).
 unsorted_meta = {k: meta[k] for k in reversed(expected_keys)}
 entry_obj_unsorted = {**entry_obj, "source_fragment": unsorted_meta}
-new_lines = []
-for ln in raw_lines:
-    if ln.startswith("entry:"):
-        new_lines.append("entry: " + json.dumps(entry_obj_unsorted, ensure_ascii=False, allow_nan=False))
-    else:
-        new_lines.append(ln)
 body = frag_path.read_text(encoding="utf-8").split("\n---\n", 1)[1]
-header = "\n".join(ln for ln in new_lines if ln != "---" and not ln.startswith(body[:10]))
 # Reconstruct exact frontmatter + body cleanly
 hdr_lines = frag_path.read_text(encoding="utf-8").split("\n---\n", 1)[0].splitlines()
 rebuilt_hdr = []
@@ -103,7 +95,61 @@ episodic_store.persist_source_fragments(vault, "sid-det-1", "proj", [frag])
 check("existing custom .gitattributes rule preserved with *.md -text appended",
       attrs_path.read_text(encoding="utf-8") == "*.txt text\n*.md -text\n")
 
-# Clean temporary helper unused import note
-_ = os.name
+# F3: tool fragment with artifact + session_note must sort ALL metadata keys alphabetically
+tool_frag = {
+    "role": "tool",
+    "timestamp": "2026-12-21T10:01:00Z",
+    "block_index": 1,
+    "part_index": 0,
+    "tool_use_id": "call_1",
+    "is_error": False,
+    "artifact": "src/a.py",
+    "text": "Read ok.",
+}
+saved_tool = episodic_store.persist_source_fragments(
+    vault, "sid-det-2", "proj", [tool_frag], session_note="sess-1")
+tool_meta = saved_tool[0][7]["source_fragment"]
+check("F3: returned source_fragment keys including artifact and session_note are sorted",
+      list(tool_meta.keys()) == sorted(tool_meta.keys()))
+tool_path = vault / saved_tool[0][7]["episode_source"]
+tool_entry_line = next(ln for ln in tool_path.read_text(encoding="utf-8").splitlines()
+                       if ln.startswith("entry:"))
+tool_entry_obj = json.loads(tool_entry_line.split(":", 1)[1])
+check("F3: on-disk source_fragment keys including artifact and session_note are sorted",
+      list(tool_entry_obj["source_fragment"].keys()) == sorted(tool_entry_obj["source_fragment"].keys()))
+
+# F1: Unicode line separators (U+2028, U+2029, U+0085) in JSON frontmatter must not split lines
+uni_title = "line\u2028sep\u2029nel\x85end"
+uni_stem = "episode-2026-12-21-unisep-0"
+uni_rec = [(uni_stem, "pattern", "proj", uni_title, "Body text.", "", 0.9)]
+saved_uni = episodic_store.persist(vault, "sid-uni-1", "proj", uni_rec, {})
+uni_ok = False
+try:
+    loaded = episodic_store.load(vault)
+    found_uni = episodic_store.find(vault, uni_stem)
+    uni_ok = (loaded[uni_stem]["title"] == uni_title
+              and found_uni is not None and found_uni["title"] == uni_title)
+except ValueError as exc:
+    print(f"       (F1 error: {exc})")
+check("F1: episode title with U+2028, U+2029, and U+0085 round-trips via load() and find()",
+      uni_ok)
+
+# F1 on source_fragment.artifact as well (non-printable? U+2028 fails isprintable; test session_note!)
+uni_note_frag = {
+    "role": "user",
+    "timestamp": "2026-12-21T10:02:00Z",
+    "block_index": 2,
+    "part_index": 0,
+    "tool_use_id": None,
+    "is_error": None,
+    "text": "User note with unicode separator.",
+}
+saved_uni_frag = episodic_store.persist_source_fragments(
+    vault, "sid-uni-2", "proj", [uni_note_frag], session_note="note\u2028sep\u2029nel\x85x")
+uni_frag_stem = saved_uni_frag[0][0]
+found_frag = episodic_store.find_source_fragment(vault, uni_frag_stem, "proj")
+check("F1: source_fragment with U+2028/U+2029/U+0085 in session_note round-trips via find_source_fragment()",
+      found_frag is not None and found_frag["source_fragment"]["session_note"] == "note\u2028sep\u2029nel\x85x")
+
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

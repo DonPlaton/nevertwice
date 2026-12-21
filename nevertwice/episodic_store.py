@@ -87,7 +87,8 @@ def _read(path: Path) -> tuple[str, str, dict]:
             raise ValueError("missing episode frontmatter")
         header, body = match.groups()
         meta = {}
-        for line in header.splitlines():
+        for raw_line in header.split("\n"):
+            line = raw_line.rstrip("\r")
             key, value = line.split(":", 1)
             if key in meta:
                 raise ValueError("duplicate episode metadata")
@@ -155,6 +156,7 @@ def persist_source_fragments(vault: Path, session_id: str, project: str, fragmen
             metadata["artifact"] = fragment["artifact"]
         if session_note is not None:
             metadata["session_note"] = session_note
+        metadata = dict(sorted(metadata.items()))
         text = fragment["text"]
         stem = _fragment_stem(owner, project, metadata, text)
         rel = f"Episodes/{owner}-{_digest(stem)[:16]}.md"

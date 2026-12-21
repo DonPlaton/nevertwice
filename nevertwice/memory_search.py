@@ -62,20 +62,8 @@ _is_hypothetical_entry = _evidence.is_hypothetical_entry
 
 
 def _query_tokens(query: str) -> set:
-    """The query's lexical profile, widened ONLY for two relation/origin shapes (A6.7).
-
-    A status question is answered by a chunk that says "single", "breakup" - words the
-    question itself never contains; an origin question ("Where did you move from?") by a
-    chunk naming the country. The expansion belongs to the QUERY, not to `_tokens`: adding
-    these vocabulary items to every document's token set changed document profiles and
-    shifted S4's chunk boundaries/rankings (A6.6). A normal query's profile is untouched.
-    """
-    out = set(m._tokens(query))
-    if "statu" in out and ("relationship" in out or "marit" in out):
-        out |= {"singl", "breakup"}
-    if "move" in out and any(w in (query or "").lower() for w in ("where", "from")):
-        out.add("countri")
-    return out
+    """Return the query's normalized lexical tokens without domain-specific synonym injection."""
+    return set(m._tokens(query))
 
 
 def _linked(stem: str, ntype: str, limit: int = 6) -> list[str]:
@@ -203,10 +191,11 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     excluded_count = len(scoped) - len(eligible)
     cache = dict(eligible)
     def with_context(hits):
+        non_src = [(s, r) for s, r in scoped if not s.startswith("episode-src-")]
         return m._complete_episode_context(
             hits, query, project, k, candidates=cache,
-            allow_assistant_fallback=bool(scoped) and all(
-                _evidence.is_hypothetical_entry(row) for _, row in scoped))
+            allow_assistant_fallback=bool(non_src) and all(
+                _evidence.is_hypothetical_entry(row) for _, row in non_src))
 
     cands = [(s, r) for s, r in eligible if isinstance(r.get("vec"), list)]
     if not cands:

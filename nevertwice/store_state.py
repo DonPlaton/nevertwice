@@ -234,9 +234,16 @@ class FileGate:
                     expired = time.monotonic() >= deadline
                     if self.strict_io:
                         import errno
-                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        contention = ((errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLOCK", errno.EACCES))
+                                      if os.name == "nt" else (errno.EACCES, errno.EAGAIN))
+                        if exc.errno not in contention:
                             raise
                         if expired:
+                            winerror = getattr(exc, "winerror", None)
+                            if winerror is not None:
+                                raise GateBusy(exc.errno, exc.strerror, exc.filename, winerror) from exc
+                            if exc.filename is not None:
+                                raise GateBusy(exc.errno, exc.strerror, exc.filename) from exc
                             raise GateBusy(*exc.args) from exc
                     if expired:
                         raise

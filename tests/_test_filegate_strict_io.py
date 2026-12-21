@@ -44,7 +44,8 @@ child = subprocess.Popen([sys.executable, "-c", program, str(gate_path)], cwd=HE
                          env=os.environ.copy(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, encoding="utf-8")
 try:
-    assert child.stdout.readline().strip() == "OWNED"
+    line = child.stdout.readline().strip()
+    assert line == "OWNED", f"child handshake failed: got {line!r}, stderr={child.stderr.read()!r}"
     default_exc = None
     try:
         with store_state.FileGate(gate_path):
@@ -143,7 +144,8 @@ child2 = subprocess.Popen([sys.executable, "-c", program, str(gate_path3)], cwd=
                           env=os.environ.copy(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, encoding="utf-8")
 try:
-    assert child2.stdout.readline().strip() == "OWNED"
+    line2 = child2.stdout.readline().strip()
+    assert line2 == "OWNED", f"child2 handshake failed: got {line2!r}, stderr={child2.stderr.read()!r}"
     t4 = time.monotonic()
     busy_ret = m.acquire_lock(timeout_s=0.08, strict_io=True)
     check("acquire_lock(strict_io=True) returns False on GateBusy contention",
@@ -154,6 +156,25 @@ finally:
     if child2.poll() is None:
         child2.kill()
         child2.communicate(timeout=10)
+
+# 6. F2: Windows EDEADLOCK is treated as contention (GateBusy) and preserves winerror/filename
+deadlock_errno = getattr(errno, "EDEADLOCK", 36)
+win_exc = OSError(deadlock_errno, "resource deadlock", str(gate_path), 33)
+caught_dl = None
+with patch.object(store_state.os, "name", "nt"), \
+        patch.dict(sys.modules, {"msvcrt": type("FakeMsvcrt", (), {
+            "LK_NBLCK": 2, "LK_UNLCK": 0,
+            "locking": staticmethod(lambda *a, **k: (_ for _ in ()).throw(win_exc)),
+        })()}):
+    try:
+        with store_state.FileGate(gate_path, timeout_s=0.05, strict_io=True):
+            pass
+    except OSError as exc:
+        caught_dl = exc
+check("F2: Windows EDEADLOCK raises GateBusy preserving filename and winerror",
+      isinstance(caught_dl, store_state.GateBusy)
+      and caught_dl.filename == str(gate_path)
+      and getattr(caught_dl, "winerror", None) == 33)
 
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
