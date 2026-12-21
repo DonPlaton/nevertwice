@@ -67,7 +67,10 @@ def main():
                   "--rebuild (old vectors are in a different space)", file=sys.stderr)
             rebuild = True
         try:
-            _run_embed(rebuild, text_only=text_only, force=force)
+            if text_only:
+                _run_embed(rebuild, text_only=True, force=force)
+            else:
+                _run_embed(rebuild)
         except m.CacheWriteUnavailable as exc:
             print(f"[embed_index] {exc}", file=sys.stderr)
             sys.exit(3)
@@ -265,7 +268,7 @@ def _run_embed(rebuild: bool, *, text_only: bool = False, force: bool = False,
         if m.save_embed_meta(meta) is False:
             raise m.CacheWriteUnavailable("Search cache metadata was not saved; inspect the storage before retrying.")
     elif rebuild and force:
-        for suffix in ("", ".bak", ".prev"):
+        for suffix in (".prev", ".bak", ""):
             meta_fp = m.EMBED_META.with_name(m.EMBED_META.name + suffix)
             try:
                 meta_fp.unlink(missing_ok=True)
