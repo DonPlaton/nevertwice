@@ -308,7 +308,7 @@ def bind(spec: Mapping[str, Any], env: Mapping[str, str]) -> tuple[dict, dict]:
 def s7_capture(m, *, session_id: str, transcript_path: str, cwd: str, project: str) -> dict:
     """The hook's reader on a rendered Claude Code JSONL, wrapped exactly as api.capture_session wraps the ingest path:
     the same checks, lock, store, processed-db, post-steps and summary (F-N3 compares the call sequences by AST)."""
-    if not m.llm_available():
+    if not m.capture_backend_available():
         raise RuntimeError("no LLM backend (cloud key unset + Ollama down)")
     if not m.acquire_lock(timeout_s=120):
         raise RuntimeError("could not acquire vault lock - another process is busy")
