@@ -332,6 +332,15 @@ class EvidencePackRenderer(unittest.TestCase):
         self.assertNotIn("DROPPED_BIG", pack)
         self.assertLess(pack.index("FIRST_TURN"), pack.index("SECOND_TURN"))
 
+    def test_guidance_cannot_evict_highest_ranked_admissible_hit_when_rank_one_oversized(self):
+        row0 = _ep("episode-2023-05-11-s1-0", "2023-05-11", "OVERSIZED_R1 " + "a" * 2300, score=0.99)
+        row1 = _ep("episode-2023-08-01-s2-0", "2023-08-01", "R2_ADMISSIBLE " + "b" * 1920, score=0.85)
+        row2 = {"title": "Tiny"}
+        pack = api.format_evidence_pack([row0, row1, row2], max_chars=2200, include_guidance=True)
+        self.assertLessEqual(len(pack), 2200)
+        self.assertIn("R2_ADMISSIBLE", pack)
+        self.assertIn("Tiny", pack)
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False).result

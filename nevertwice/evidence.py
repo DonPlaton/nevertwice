@@ -366,10 +366,10 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
 
     # Admit strictly by relevance rank first, re-rendering rel_sess only over admitted hits
     # so lower-ranked chunks can never bloat an earlier session and evict a higher-ranked hit.
-    def _admit_by_rank(with_guidance: bool) -> tuple[str, bool]:
+    def _admit_by_rank(with_guidance: bool) -> tuple[str, int | None]:
         admitted: list[dict] = []
         admitted_stems: set[str] = set()
-        admitted_first = False
+        first_idx: int | None = None
         best = ""
         for idx, row in enumerate(valid_rows):
             ctx_of = str(row.get("context_of") or "")
@@ -381,18 +381,18 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
                 stem = str(row.get("stem") or "")
                 if stem:
                     admitted_stems.add(stem)
-                if idx == 0:
-                    admitted_first = True
+                if first_idx is None:
+                    first_idx = idx
                 best = cand
-        return best, admitted_first
+        return best, first_idx
 
-    best_g, first_g = _admit_by_rank(include_guidance)
-    if best_g and (first_g or not include_guidance):
+    best_g, idx_g = _admit_by_rank(include_guidance)
+    if best_g and (idx_g == 0 or not include_guidance):
         return best_g
 
     if include_guidance:
-        best_ng, first_ng = _admit_by_rank(False)
-        if first_ng or (best_ng and not best_g):
+        best_ng, idx_ng = _admit_by_rank(False)
+        if idx_ng is not None and (idx_g is None or idx_ng < idx_g):
             return best_ng
         if best_g:
             return best_g
