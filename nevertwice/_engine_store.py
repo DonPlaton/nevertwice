@@ -51,6 +51,28 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
+import _thread as _vault_threads
+
+_LOCK_THREAD_OWNERS = {}
+_LOCK_THREAD_GATE = _vault_threads.allocate_lock()
+
+
+def _vault_lock_after_fork() -> None:
+    """Fork inherits lock bytes, but the owning parent thread cannot unlock them."""
+    global _LOCK_THREAD_GATE, _LOCK_THREAD_OWNERS
+    _LOCK_THREAD_GATE = _vault_threads.allocate_lock()
+    _LOCK_THREAD_OWNERS = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_vault_lock_after_fork)
+
+
+def _lock_thread_can_touch(lock: Path) -> bool:
+    owner = _LOCK_THREAD_OWNERS.get(lock)
+    return owner is None or owner == (os.getpid(), _vault_threads.get_ident())
+
+
 def _lock_file() -> Path:
     # Derived from VAULT at CALL time, never snapshotted at import: an import-time
     # `VAULT / ".lock"` constant diverges from a VAULT that tests (or embedders of the
@@ -59,77 +81,97 @@ def _lock_file() -> Path:
     return VAULT / ".lock"
 
 
+def _lock_gate_file() -> Path:
+    # Machine-local coordination belongs with the existing service files,
+    # outside canonical memory and its golden/Git snapshots. Never unlink it.
+    directory = VAULT / ".logs"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / ".lock.guard"
+
+
 def acquire_lock(timeout_s: float = 30) -> bool:
     try:
         VAULT.mkdir(parents=True, exist_ok=True)
     except OSError as e:
-        # An unreachable store cannot be locked, and this mkdir - not the guarded one in
-        # `main()` - is the line that threw OSError out of SessionEnd and PreCompact when the
-        # drive was gone. A lock we cannot take is already a "no" every caller handles, so say
-        # no: the event ends with "could not acquire", the agent's tool call is untouched.
         log(f"vault lock: store unreachable ({type(e).__name__}: {e})")
         return False
     lock = _lock_file()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        with _LOCK_THREAD_GATE:
+            if _acquire_vault_lease(lock):
+                return True
+        time.sleep(LOCK_RETRY_S)
+    return False
+
+
+def try_acquire_lock() -> bool:
+    """Attempt the existing vault lock once, without sleeping on contention."""
+    if not _LOCK_THREAD_GATE.acquire(blocking=False):
+        return False
+    try:
+        return _acquire_vault_lease(_lock_file())
+    finally:
+        _LOCK_THREAD_GATE.release()
+
+
+def _acquire_vault_lease(lock: Path) -> bool:
+    """Attempt the cross-process gate while holding the thread gate."""
+    acquired = False
+    try:
+        with _store_state.FileGate(_lock_gate_file()):
+            acquired = _acquire_gated_lock(lock)
+    except OSError:
+        # Gate cleanup can fail after the PID lock has been granted. Keep that
+        # ownership visible so the caller releases the lock in its finally block.
+        pass
+    return acquired
+
+
+def _acquire_gated_lock(lock: Path) -> bool:
+    """Create or reclaim while every cooperating process holds the same gate."""
+    while True:
         try:
             fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            age = time.time() - lock.stat().st_mtime
             try:
-                os.write(fd, str(os.getpid()).encode())
-            finally:
-                os.close(fd)
-            # Confirm ownership: on filesystems where O_EXCL isn't fully atomic
-            # (some NTFS/SMB shares) two processes can both "create" the file; the
-            # pid that survives in it is the real owner, the other backs off
-            # instead of both proceeding into the critical section (audit LOW).
+                holder = int((lock.read_text() or "0").strip() or 0)
+            except (ValueError, OSError):
+                holder = 0
+            reclaim = ((not _pid_alive(holder)) if holder > 0 else age > LOCK_STALE_S) or age > LOCK_STALE_S * 10
+            if not reclaim:
+                return False
+            # The gate closes the stale-read/rename gap: another new owner cannot
+            # be published between this liveness check and this rename.
+            stale = lock.with_name(f"{lock.name}.stale.{os.getpid()}")
+            os.replace(lock, stale)
             try:
-                if (lock.read_text() or "").strip() != str(os.getpid()):
-                    time.sleep(LOCK_RETRY_S)
-                    continue
+                stale.unlink(missing_ok=True)
             except OSError:
                 pass
-            return True
-        except FileExistsError:
-            # Only reclaim a stale lock whose holder PID is actually dead -
-            # avoids two processes both deleting a fresh lock (audit F12 TOCTOU).
-            try:
-                age = time.time() - lock.stat().st_mtime
-                try:
-                    holder = int((lock.read_text() or "0").strip() or 0)
-                except (ValueError, OSError):
-                    holder = 0
-                # Steal a lock whose holder is provably dead IMMEDIATELY - don't wait
-                # out LOCK_STALE_S, or a crashed holder with a fresh mtime wedges every
-                # writer for 10 min (audit A19). An unknown/empty pid (holder crashed
-                # between create and pid-write) still falls back to the age guard. The
-                # outer age ceiling (10× stale) breaks the one remaining wedge: a crashed
-                # holder whose PID was RE-USED by an unrelated live process would otherwise
-                # hold the lock forever (code-review 2026-07) - no legitimate hook run
-                # lasts 100 minutes.
-                reclaim = ((not _pid_alive(holder)) if holder > 0 else age > LOCK_STALE_S) \
-                    or age > LOCK_STALE_S * 10
-                if reclaim:
-                    # Reclaim by atomic RENAME, never a blind unlink: between our
-                    # stat/read and the delete another waiter may have already
-                    # reclaimed and re-created the lock - a delayed unlink would then
-                    # destroy the NEW owner's fresh lock and let two writers into the
-                    # critical section (review 2026-08 TOCTOU). Exactly one contender
-                    # wins the rename; losers see FileNotFoundError and re-loop.
-                    stale = lock.with_name(f"{lock.name}.stale.{os.getpid()}")
-                    try:
-                        os.replace(lock, stale)     # replace: survives a leftover .stale
-                    except OSError:
-                        time.sleep(LOCK_RETRY_S)
-                        continue
-                    try:
-                        stale.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    continue
-            except (FileNotFoundError, OSError):
-                pass
-            time.sleep(LOCK_RETRY_S)
-    return False
+            continue
+        try:
+            payload = str(os.getpid()).encode("ascii")
+            if os.write(fd, payload) != len(payload):
+                raise OSError("incomplete lock PID write")
+        except BaseException:
+            # Still under the gate; no cooperating process can own this file yet.
+            os.close(fd)
+            lock.unlink(missing_ok=True)
+            raise
+        else:
+            os.close(fd)
+        try:
+            holder = (lock.read_text() or "").strip()
+        except OSError:
+            # Exclusive creation succeeded, and both gates still exclude other writers.
+            lock.unlink(missing_ok=True)
+            raise
+        if holder != str(os.getpid()):
+            return False
+        _LOCK_THREAD_OWNERS[lock] = (os.getpid(), _vault_threads.get_ident())
+        return True
 
 
 def _lock_holder_pid() -> str | None:
@@ -168,7 +210,7 @@ def _lock_holder_pid() -> str | None:
 
 
 def holds_lock() -> bool:
-    """Does THIS process hold the vault lock right now?
+    """Does this caller hold the vault lock right now?
 
     `acquire_lock` is not reentrant - it spins out its timeout against our own live pid - so a
     writer reached from inside a holder (the guard-generating pass under `consolidate --apply`)
@@ -177,178 +219,48 @@ def holds_lock() -> bool:
     `release_lock`/`refresh_lock`, which tolerate an empty file to stay compatible with a holder
     that crashed between create and pid-write.
     """
-    return _lock_holder_pid() == str(os.getpid())
+    with _LOCK_THREAD_GATE:
+        return _lock_thread_can_touch(_lock_file()) and _lock_holder_pid() == str(os.getpid())
 
 
 def release_lock():
     lock = _lock_file()
-    try:
-        # Only release a lock we still OWN: after a stale-steal the file belongs to
-        # the new holder, and the old holder's unconditional unlink admitted a third
-        # writer into the critical section (review 2026-08). A positively-foreign
-        # pid means back off; an unreadable file keeps the old unlink behavior.
-        held = _lock_holder_pid()
-        if held is None or held not in ("", str(os.getpid())):
+    with _LOCK_THREAD_GATE:
+        if not _lock_thread_can_touch(lock):
             return
-    except OSError:
-        pass
-    try:
-        lock.unlink(missing_ok=True)
-    except OSError:
-        pass
+        try:
+            if not lock.exists():
+                _LOCK_THREAD_OWNERS.pop(lock, None)
+                return
+            with _store_state.FileGate(_lock_gate_file(), timeout_s=5):
+                held = _lock_holder_pid()
+                if held is None or held not in ("", str(os.getpid())):
+                    return
+                lock.unlink(missing_ok=True)
+                _LOCK_THREAD_OWNERS.pop(lock, None)
+        except OSError as exc:
+            log(f"vault lock release deferred: {type(exc).__name__}: {exc}")
 
 
 def refresh_lock() -> None:
-    """Touch the lock's mtime, but ONLY while we still own it.
-
-    Long LEGITIMATE holds exist (a 25-transcript sweep on the Ollama fallback, process_now over
-    a big backlog) and the holder never updated the mtime, so past the 10x-stale ceiling a
-    concurrent hook STOLE the lock from a live process (review 2026-08). Every per-transcript
-    unit calls this.
-
-    The ownership test is `release_lock`'s, and for the same reason: touching a lock we do not
-    hold keeps somebody else's alive. `acquire_lock` frees a dead holder immediately by PID, so
-    the one wedge a foreign refresh can create is also the one the `LOCK_STALE_S * 10` ceiling
-    exists to break - a crashed holder whose PID has been re-used by an unrelated live process.
-    A stray refresh resets that clock forever. `consolidate_memory`'s judge loop reaches this on
-    a DRY RUN, holding no lock at all."""
+    """Refresh only our own PID lock, under the same short coordination gate."""
     lock = _lock_file()
-    try:
-        held = _lock_holder_pid()
-        if held is None or held not in ("", str(os.getpid())):
+    with _LOCK_THREAD_GATE:
+        if not _lock_thread_can_touch(lock):
             return
-    except OSError:
-        pass
-    try:
-        os.utime(lock)
-    except OSError:
-        pass
+        try:
+            if not lock.exists():
+                return
+            with _store_state.FileGate(_lock_gate_file(), timeout_s=5):
+                held = _lock_holder_pid()
+                if held is None or held not in ("", str(os.getpid())):
+                    return
+                os.utime(lock, None)
+        except OSError as exc:
+            log(f"vault lock refresh deferred: {type(exc).__name__}: {exc}")
 
 
 # ── Gardening: archive old session notes, prune old DB entries ────────
-
-def _archive_dest(arch: Path, name: str) -> Path:
-    """Collision-safe destination in an Archive/-style folder: a bare
-    os.replace(p, arch/p.name) silently OVERWROTE an already-archived note with
-    the same stem (a re-mined old transcript re-creates old stems dated by the
-    ORIGINAL session date) - destroying the earlier copy's merged fragments and
-    provenance (review 2026-08). Suffix -2, -3, ... instead."""
-    t = arch / name
-    if not t.exists():
-        return t
-    stem, ext = os.path.splitext(name)
-    for i in range(2, 100):
-        t = arch / f"{stem}-{i}{ext}"
-        if not t.exists():
-            return t
-    return arch / name
-
-
-def archive_old_sessions(days: int | None = None) -> int:
-    # Resolved HERE, not in the signature: a default argument is evaluated once at
-    # def time, so a module constant frozen there stops answering to the module.
-    days = ARCHIVE_AFTER_DAYS if days is None else days
-    sess = VAULT / "Sessions"
-    if not sess.exists():
-        return 0
-    arch = sess / "Archive"
-    arch.mkdir(exist_ok=True)
-    cutoff = (datetime.now() - timedelta(days=days)).date()
-    moved = 0
-    for p in sess.glob("*.md"):
-        try:
-            note_date = datetime.strptime(p.stem[:10], "%Y-%m-%d").date()
-        except ValueError:
-            try:
-                note_date = datetime.fromtimestamp(p.stat().st_mtime).date()
-            except OSError:
-                continue
-        if note_date >= cutoff:
-            continue
-        try:
-            os.replace(p, _archive_dest(arch, p.name))   # atomic; collision-safe name
-            moved += 1
-        except OSError as e:
-            log(f"Archive failed for {p.name}: {e}")
-    if moved:
-        log(f"Archived {moved} session note(s) older than {days}d")
-    return moved
-
-
-def archive_old_typed(days: int | None = None) -> int:
-    """Move typed notes (Patterns/Mistakes/Decisions) older than `days` into a
-    per-folder Archive/ subdir. Knowledge is preserved (moved, never deleted, and still
-    recallable - B2), but the live folders - and the dedup-grounding glob that scans them - stop
-    growing without bound (audit F24). Obsidian resolves [[stem]] regardless of
-    folder, so existing wikilinks keep working after the move.
-
-    A5/C10 (Q5): a `universal`-project note is EXEMPT from this date-based aging. Its stem's
-    date is when the cluster was last promoted, not when the lesson stopped being true -
-    `principles.py` re-derives the whole `universal` pool from the live corpus every
-    consolidation run, and its OWN retirement rule (a cluster's sources dropping below two
-    projects) is the correct forgetting signal for this project, not wall-clock age. Without
-    this exemption a universal note promoted once and never re-clustered (e.g. promotion
-    disabled again) would silently age out from under `retrieve_cross_project`, which is a
-    different, quieter failure than the deliberate retirement A5 already performs."""
-    # Resolved HERE, not in the signature: a default argument is evaluated once at
-    # def time, so a module constant frozen there stops answering to the module.
-    days = TYPED_ARCHIVE_AFTER_DAYS if days is None else days
-    moved = 0
-    archived_stems = []
-    cutoff = (datetime.now() - timedelta(days=days)).date()
-    for folder in TYPE_FOLDER.values():
-        d = VAULT / folder
-        if not d.exists():
-            continue
-        arch = d / "Archive"
-        arch.mkdir(exist_ok=True)
-        for p in d.glob("*.md"):
-            parsed = parse_typed_stem(p.stem)
-            if parsed and parsed["project"] == UNIVERSAL_PROJECT:
-                continue
-            try:
-                note_date = datetime.strptime(p.stem[:10], "%Y-%m-%d").date()
-            except ValueError:
-                continue
-            if note_date >= cutoff:
-                continue
-            try:
-                dest = _archive_dest(arch, p.name)            # collision-safe name
-                os.replace(p, dest)                           # atomic
-                moved += 1
-                archived_stems.append((p.stem, dest.stem))
-            except OSError as e:
-                log(f"Typed archive failed for {p.name}: {e}")
-    # B2 (K46, 2026-09-25): an archived note is OLD, not retracted - the engine's own rule
-    # (`_live_note_exists`: "Archive/ is age ... must still be recallable"). This pass used to drop
-    # the note's vector and index row as well (audit D2, "so archived titles stop surfacing"), and
-    # recall reads candidates from those two only, so every lesson older than the window - and
-    # every note an importer of old transcripts wrote - vanished from recall the day it was
-    # written. The file still moves (the live folders stay small); the entry stays, marked
-    # `archived` and re-keyed when the collision-safe name renamed the file. Ranking ages it
-    # through the existing decay (`_salience_mult`), no new parameter.
-    if archived_stems:
-        cache = load_embed_cache()
-        put, gone = {}, []
-        for old, new in archived_stems:
-            entry = cache.get(old)
-            if not isinstance(entry, dict):
-                continue
-            if new != old:
-                cache.pop(old, None)
-                gone.append(old)
-            entry["archived"] = True
-            cache[new] = entry
-            put[new] = entry
-        if (put or gone) and save_embed_cache(cache, put=put, delete=gone or None):
-            # F13: the index follows the cache only when the cache change reached the disk
-            if gone:
-                sync_scale_index(delete=gone)
-            sync_scale_index(records=put)
-    if moved:
-        log(f"Archived {moved} typed note(s) older than {days}d")
-    return moved
-
 
 def prune_processed_db(db: dict, days: int | None = None) -> int:
     # Resolved HERE, not in the signature: a default argument is evaluated once at
@@ -560,7 +472,7 @@ def truncate_smart(text: str, max_chars: int) -> str:
     return text[:head_len] + sep + text[-tail_len:]
 
 
-def _iter_events(path: str, from_byte: int = 0):
+def _iter_events(path: str, from_byte: int = 0, *, before_byte: int | None = None):
     """Yield parsed events from a JSONL transcript (resilient to partial lines).
 
     `from_byte` mines only the region added since a recorded watermark. Re-reading a
@@ -590,7 +502,10 @@ def _iter_events(path: str, from_byte: int = 0):
                 mid_line = f.buffer.read(1) != b"\n"        # buffer now sits at from_byte
                 if mid_line:
                     f.readline()           # discard the partial remainder of that line
-            for line in f:
+            lines = f if before_byte is None else iter(f.readline, "")
+            for line in lines:
+                if before_byte is not None and f.tell() > before_byte:
+                    break
                 line = line.strip()
                 if not line:
                     continue
@@ -630,13 +545,57 @@ def read_session_meta(path: str) -> dict:
     return {"cwd": cwd, "timestamp": ts}
 
 
+def _tool_result_line(block: dict, cap: int) -> str:
+    """Keep a bounded observation as data, without inventing a user assertion."""
+    content = block.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return ""
+    content = redact_secrets(content)
+    call_id = block.get("tool_use_id")
+    call_id = redact_secrets(call_id)[:80] if isinstance(call_id, str) and call_id else "unknown"
+    error = block.get("is_error")
+    error = error if type(error) is bool else None
+
+    def encode(text: str, truncated: bool) -> str:
+        value = json.dumps({"tool_use_id": call_id, "is_error": error,
+                            "content": text, "truncated": truncated}, ensure_ascii=False)
+        # splitlines recognizes these separators even inside a JSON string. Escape
+        # '<' too, so quoted system-reminder text cannot control boilerplate removal.
+        return (value.replace("\x85", "\\u0085").replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029").replace("<", "\\u003c"))
+
+    whole = encode(content, False)
+    if len(whole) <= cap:
+        return "tool: " + whole
+    if len(encode("", True)) > cap:
+        return ""
+    # JSON true is shorter than false: a full string that fits only with true
+    # must not be reported as truncated without actually removing anything.
+    low, high = 0, min(len(content) - 1, cap)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(encode(content[:middle], True)) <= cap:
+            low = middle
+        else:
+            high = middle - 1
+    return "tool: " + encode(content[:low], True)
+
+
 def _user_lines(content, cap: int) -> list[str]:
     if isinstance(content, str):
         return [f"USER: {content[:cap]}"] if content.strip() else []
     if isinstance(content, list):
-        return [f"USER: {c.get('text', '')[:cap]}"
-                for c in content
-                if isinstance(c, dict) and c.get("type") == "text"]
+        lines = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
+                lines.append(f"USER: {block.get('text', '')[:cap]}")
+            elif block.get("type") == "tool_result":
+                line = _tool_result_line(block, cap)
+                if line:
+                    lines.append(line)
+        return lines
     return []
 
 
@@ -667,13 +626,22 @@ def _format_event(evt: dict, cap: int) -> list[str]:
     return []
 
 
-def read_transcript(path: str, from_byte: int = 0) -> dict:
+def read_transcript(path: str, from_byte: int = 0, *,
+                    include_source_fragments: bool = False, source_root=None) -> dict:
     """Single full pass - returns {body, cwd, timestamp}.
 
     Body lines are individually capped at MAX_MESSAGE_CHARS so one giant paste
     cannot starve the rest; the global budget is then applied by truncate_smart.
     """
     lines: list[str] = []
+    fragments: list[dict] = []
+    source_reader = _sibling("source_fragments") if include_source_fragments else None
+    tool_files: dict = {}
+    file_results: list = []
+
+    def scrub(text: str) -> str:
+        return redact_secrets(_SYSREM_RE.sub(" ", text))
+
     cwd = ts = None
     cap = MAX_MESSAGE_CHARS
     for evt in _iter_events(path, from_byte):
@@ -681,6 +649,34 @@ def read_transcript(path: str, from_byte: int = 0) -> dict:
         cwd = cwd or ec
         ts = ts or et
         lines.extend(_format_event(evt, cap))
+        if source_reader is not None:
+            if source_root is not None:
+                for call_id, file_ref in source_reader.tool_file_targets(
+                        evt, cwd=ec or source_root, root=source_root, redact=scrub):
+                    tool_files[call_id] = None if call_id in tool_files else file_ref
+            rows = source_reader.project_event_fragments(
+                evt, redact=scrub, max_source_chars=cap, max_fragment_chars=512)
+            if source_root is not None:
+                for row in rows:
+                    if row["role"] == "tool" and row["tool_use_id"]:
+                        raw = evt["message"]["content"][row["block_index"]]["tool_use_id"]
+                        file_results.append((raw, raw in tool_files, row))
+            fragments.extend(rows)
+    earlier_files = {}
+    if from_byte > 0 and file_results:
+        missing = {raw for raw, _, _ in file_results if raw not in tool_files}
+        if missing:
+            # A result can arrive after the watermark while its tool call is in
+            # the acknowledged prefix. Read only call metadata, only at capture.
+            for evt in _iter_events(path, before_byte=from_byte):
+                for call_id, file_ref in source_reader.tool_file_targets(
+                        evt, cwd=evt.get("cwd") or source_root, root=source_root, redact=scrub):
+                    if call_id in missing:
+                        earlier_files[call_id] = None if call_id in earlier_files else file_ref
+    for raw, call_precedes, row in file_results:
+        file_ref = tool_files.get(raw) if call_precedes else earlier_files.get(raw)
+        if file_ref:
+            row["artifact"] = file_ref
     if from_byte > 0:
         # A re-mine reads the tail, but the session started where the FILE starts. Taking
         # the timestamp from the first event after the watermark re-dated a session that
@@ -690,7 +686,10 @@ def read_transcript(path: str, from_byte: int = 0) -> dict:
         head = read_session_meta(path)
         cwd = head.get("cwd") or cwd
         ts = head.get("timestamp") or ts
-    return {"body": "\n".join(lines), "cwd": cwd, "timestamp": ts}
+    result = {"body": "\n".join(lines), "cwd": cwd, "timestamp": ts}
+    if include_source_fragments:
+        result["source_fragments"] = fragments
+    return result
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -1346,6 +1345,22 @@ def _embed_cloud(text: str, kind: str | None, timeout: int | None):
 _EMBED_TEXT_MEMO: dict = {"key": None, "vec": None}
 
 
+def _embedding_input_identity(text: str, kind: str | None,
+                              project: str | None) -> tuple:
+    """Effective provider input/space for the one-slot memo and persisted reuse proof."""
+    raw = (text or "")[:2000]
+    if EMBED_PROVIDER == "ollama":
+        endpoint = OLLAMA_EMBED_URL
+        raw = _embed_prefix(kind) + raw
+    elif EMBED_PROVIDER == "gemini":
+        endpoint = _EMBED_PROVIDER_URL["gemini"].format(model=_safe_model_seg(EMBED_MODEL))
+    elif EMBED_PROVIDER == "cohere":
+        endpoint = _EMBED_PROVIDER_URL["cohere"]
+    else:
+        endpoint = EMBED_BASE_URL or _EMBED_PROVIDER_URL.get(EMBED_PROVIDER, _EMBED_PROVIDER_URL["openai"])
+    return EMBED_PROVIDER, EMBED_MODEL, project, kind, endpoint, raw
+
+
 def embed_text(text: str, kind: str | None = None, timeout: int | None = None,
                project: str | None = None):
     """Return an embedding vector for `text`, or None on failure. Dispatches on
@@ -1359,13 +1374,6 @@ def embed_text(text: str, kind: str | None = None, timeout: int | None = None,
     to it - embedding is skipped (→ text-only / lexical recall) so local-only note text
     and query prompts can't leave the machine. Ollama is local, so it needs no gate."""
     raw = (text or "")[:2000]
-    # One-slot memo: retrieve_relevant and retrieve_cross_project embed the IDENTICAL
-    # query back-to-back on every injection event - two Ollama round-trips (0.2-2s)
-    # for bitwise-identical vectors (perf review 2026-08). Same text+kind+backend →
-    # the previous vector.
-    memo_key = (raw, kind, EMBED_PROVIDER, EMBED_MODEL)
-    if _EMBED_TEXT_MEMO["key"] == memo_key and _EMBED_TEXT_MEMO["vec"] is not None:
-        return _EMBED_TEXT_MEMO["vec"]
     if EMBED_PROVIDER != "ollama":
         # Default-DENY when the caller has no project context (review 2026-08): with
         # a local-only boundary configured, `project=None` used to fall straight
@@ -1379,8 +1387,14 @@ def embed_text(text: str, kind: str | None = None, timeout: int | None = None,
                 f"(provider {EMBED_PROVIDER}) - data stays on the machine; recall is "
                 "lexical here (use NEVERTWICE_EMBED_PROVIDER=ollama for local semantic recall)")
             return None
+    # Same current-project query on direct/cross-project recall still shares the
+    # one-slot memo. Literal prefix, endpoint and project changes cannot reuse it.
+    memo_key = _embedding_input_identity(text, kind, project)
+    if _EMBED_TEXT_MEMO["key"] == memo_key and _valid_embedding_vector(_EMBED_TEXT_MEMO["vec"]):
+        return _EMBED_TEXT_MEMO["vec"]
+    if EMBED_PROVIDER != "ollama":
         vec = _embed_cloud(raw, kind, timeout)
-        if vec:
+        if _valid_embedding_vector(vec):
             _EMBED_TEXT_MEMO["key"], _EMBED_TEXT_MEMO["vec"] = memo_key, vec
         return vec
     #: Ollama goes through the same door as every cloud provider. It used to build its own
@@ -1402,7 +1416,7 @@ def embed_text(text: str, kind: str | None = None, timeout: int | None = None,
     else:
         one = data.get("embedding")
         vec = one if isinstance(one, list) else None
-    if vec:
+    if _valid_embedding_vector(vec):
         _EMBED_TEXT_MEMO["key"], _EMBED_TEXT_MEMO["vec"] = memo_key, vec
     return vec
 
@@ -1410,7 +1424,7 @@ def embed_text(text: str, kind: str | None = None, timeout: int | None = None,
 # In-process memo for the (large) embed cache: one run re-parsed and re-serialized
 # the same ~90MB JSON once PER PROCESSED SESSION (~1s parse + ~1.6s dumps each,
 # measured) though the vault lock makes this process the only writer. Keyed by
-# (path, mtime_ns, size) so an external change - another process between our runs -
+# (path, primary identity, journal identity) so an external change - another process between our runs -
 # still forces a real reload. save_embed_cache refreshes the memo after writing.
 #
 # CONTRACT: load_embed_cache returns the memo's own dict, not a copy. The signature proves the
@@ -1438,10 +1452,11 @@ _EMBED_CACHE_MEMO: dict = {"sig": None, "data": None}
 EMBED_JOURNAL_FOLD_MIN = 64 * 1024
 
 
-def _journal_path() -> Path:
+def _journal_path(snapshot: Path | None = None) -> Path:
     """Call-time derived from EMBED_CACHE, so it follows `_rebase_vault` and a test that rebinds
     `m.EMBED_CACHE` - a module constant would bake the store the process imported with."""
-    return EMBED_CACHE.with_name(EMBED_CACHE.name + ".journal")
+    path = EMBED_CACHE if snapshot is None else snapshot
+    return path.with_name(path.name + ".journal")
 
 
 def _snapshot_base():
@@ -1463,43 +1478,51 @@ def _snapshot_base():
             "ends": hashlib.sha256(head + tail).hexdigest()[:16]}
 
 
-def _set_aside_journal(why: str) -> None:
+def _set_aside_journal(why: str) -> bool:
     """A journal that cannot be replayed is renamed, never deleted: it names notes whose vectors
-    `embed_index` can rebuild, and it is the evidence of what went wrong."""
+    `embed_index` can rebuild, and it is the evidence of what went wrong. The cooperating
+    writer holds the vault lock so simultaneous recoveries cannot choose the same name."""
     jp = _journal_path()
     if not jp.exists():
-        return
-    dest = jp.with_name(f"{jp.name}.stale-{datetime.now():%Y%m%d-%H%M%S}")
+        return True
+    base = jp.with_name(f"{jp.name}.stale-{datetime.now():%Y%m%d-%H%M%S}")
+    for ordinal in range(10000):
+        dest = base if ordinal == 0 else base.with_name(f"{base.name}-{ordinal}")
+        if not os.path.lexists(dest):
+            break
+    else:
+        log(f"Embed cache journal could not be set aside ({why}): no available recovery name")
+        return False
     try:
         os.replace(jp, dest)
         log(f"Embed cache journal set aside as {dest.name}: {why} - its notes are recallable "
             f"lexically; python -m nevertwice.embed_index re-embeds them")
+        return True
     except OSError as e:
         log(f"Embed cache journal could not be set aside ({why}): {e}")
+        return False
 
 
-def _replay_journal(data: dict) -> dict:
-    """Apply the journal to the snapshot just loaded, if the journal was written against it.
+def _replay_journal(data: dict, raw: bytes, base: dict, *, integrity=None) -> dict:
+    """Apply captured journal bytes only to the snapshot they name.
 
     A torn LAST line (a crash mid-append) costs that line. A bad line anywhere else stops the
     replay loudly - what follows it cannot be trusted to be in order. A journal whose base is not
-    this snapshot (a fold that crashed after writing the snapshot, or a writer that does not know
-    the journal rewrote it) is set aside: replaying it would resurrect or drop the wrong notes."""
-    jp = _journal_path()
-    try:
-        raw = jp.read_bytes()
-    except OSError:
-        return data
+    this snapshot (for example, during a fold) is excluded and left at its path."""
     lines = raw.split(b"\n")
     try:
         header = json.loads(lines[0])
     except ValueError:
         header = None
     if not isinstance(header, dict) or header.get("journal") != 1:
-        _set_aside_journal("no readable header")
+        log("Embed cache journal ignored: no readable header")
+        if integrity is not None and raw:
+            integrity["complete"] = False
         return data
-    if header.get("base") != _snapshot_base():
-        _set_aside_journal("it was written against another snapshot")
+    if header.get("base") != base:
+        log("Embed cache journal ignored: it was written against another snapshot")
+        if integrity is not None:
+            integrity["complete"] = False
         return data
     last = len(lines) - 1
     for i in range(1, len(lines)):
@@ -1514,6 +1537,8 @@ def _replay_journal(data: dict) -> dict:
             else:
                 log(f"Embed cache journal: line {i + 1} is unreadable - replay STOPPED there; "
                     f"python -m nevertwice.embed_index re-embeds what follows it")
+                if integrity is not None:
+                    integrity["complete"] = False
             break
         if not isinstance(op, dict):
             continue
@@ -1537,11 +1562,7 @@ def _journal_append(put: dict, delete) -> None:
         with open(jp, "rb+") as fh:
             fh.seek(-1, os.SEEK_END)
             if fh.read(1) != b"\n":
-                fh.seek(0)
-                body = fh.read()
-                keep = body.rfind(b"\n") + 1
-                fh.truncate(keep)
-                log("Embed cache journal: cut a torn tail before appending")
+                _finish_journal_tail(fh)
     for stem, entry in (put or {}).items():
         out.append(json.dumps({"put": stem, "rec": entry}, ensure_ascii=False))
     gone = sorted(set(delete or ()))
@@ -1565,63 +1586,149 @@ def _journal_fits() -> bool:
     return size <= max(EMBED_JOURNAL_FOLD_MIN, snap // 10)
 
 
-def _embed_cache_sig():
-    """What load_embed_cache's memo is keyed on: the snapshot AND the journal. Anything keyed on
-    the snapshot's mtime alone (the near-duplicate memo was) never sees a journal append."""
+class CacheReadUnavailable(RuntimeError):
+    """No compatible cache generation could be admitted in the bounded read."""
+
+
+class CacheWriteUnavailable(RuntimeError):
+    """Canonical notes may be saved, but search publication is incomplete."""
+
+def _cache_stamp(st):
+    # Windows path stat and handle fstat can report different ctime for the same file.
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _cache_path_stamp(path: Path):
     try:
-        st = EMBED_CACHE.stat()
+        return _cache_stamp(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+def _cache_pair_stamp(path: Path, journal: Path):
+    return str(path), _cache_path_stamp(path), _cache_path_stamp(journal)
+
+
+def _embed_cache_sig():
+    """Best-effort stamp for writers and the near-duplicate memo."""
+    path = EMBED_CACHE
+    try:
+        stamp = _cache_pair_stamp(path, _journal_path(path))
     except OSError:
         return None
+    return stamp if stamp[1] is not None else None
+
+
+def _capture_cache_bytes(path: Path, stamp) -> bytes | None:
+    if stamp is None:
+        return None  # The final pathname probe must confirm this absence.
     try:
-        jt = _journal_path().stat()
-        journal = (jt.st_mtime_ns, jt.st_size)
-    except OSError:
-        journal = None
-    return (str(EMBED_CACHE), st.st_mtime_ns, st.st_size, journal)
+        stream = path.open("rb")
+    except FileNotFoundError as e:
+        raise CacheReadUnavailable(f"Cache file disappeared: {path.name}") from e
+    with stream:
+        before = os.fstat(stream.fileno())
+        if _cache_stamp(before) != stamp:
+            raise CacheReadUnavailable(f"Cache file replaced before read: {path.name}")
+        raw = stream.read()
+        after = os.fstat(stream.fileno())
+        if _cache_stamp(after) != stamp or len(raw) != before.st_size:
+            raise CacheReadUnavailable(f"Cache file changed during read: {path.name}")
+    return raw
+
+
+def _read_cache_snapshot(path: Path, stamp, *, need_base: bool = False):
+    raw = _capture_cache_bytes(path, stamp)
+    if raw is None:
+        return None, None
+    base = None
+    if need_base:
+        import hashlib                   # noqa: PLC0415 - cold journal admission only
+        size = len(raw)
+        head = raw[:65536]
+        tail = raw[max(65536, size - 65536):] if size > 65536 else b""
+        base = {"size": size, "mtime_ns": stamp[3],
+                "ends": hashlib.sha256(head + tail).hexdigest()[:16]}
+    # Retain the old text-reader encoding and universal newline handling. Release
+    # the full raw snapshot before building the parsed dict.
+    content = raw.decode("utf-8", errors="replace")
+    del raw
+    if "\r" in content:
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as e:
+        log(f"Embed cache unreadable ({path.name}): {e}")
+        return None, None
+    return (data, base) if isinstance(data, dict) else (None, None)
+
+
+def _publish_embed_cache(sig, data, *, complete=True) -> None:
+    global _EMBED_CACHE_MEMO
+    _EMBED_CACHE_MEMO = {"sig": sig, "data": data, "complete": complete}
 
 
 def _forget_memo() -> None:
     """F13: after a save that did not reach the disk, memory must not claim what the disk lacks."""
-    _EMBED_CACHE_MEMO["sig"], _EMBED_CACHE_MEMO["data"] = None, None
+    _publish_embed_cache(None, None)
 
 
-def load_embed_cache() -> dict:
-    """Load the embedding cache, falling back to the .bak generation and logging
-    LOUDLY on corruption (audit M-f). The round-1 code swallowed a JSONDecodeError
-    into {} - a half-written cache silently disabled semantic recall (dropping to
-    recency) with no signal. Now a corrupt primary is recovered from .bak, and an
-    unrecoverable cache is announced so it gets rebuilt instead of degrading mutely.
+def _load_cache_generation(path: Path, journal: Path, sig) -> dict:
+    _, primary_stamp, journal_stamp = sig
+    primary_error = None
+    try:
+        data, base = _read_cache_snapshot(path, primary_stamp, need_base=journal_stamp is not None)
+    except OSError as e:
+        log(f"Embed cache unreadable ({path.name}): {e}")
+        primary_error = e
+        data = None
+    if data is not None:
+        raw = _capture_cache_bytes(journal, journal_stamp)
+        if sig != _cache_pair_stamp(path, journal) or path != EMBED_CACHE:
+            raise CacheReadUnavailable("Cache generation changed during capture")
+        integrity = {"complete": True}
+        if raw is not None:
+            data = _replay_journal(data, raw, base, integrity=integrity)
+        _publish_embed_cache(sig, data, complete=integrity["complete"])
+        return data
 
-    B3: the snapshot, then its journal replayed on top (`_replay_journal`). A snapshot
-    recovered from `.bak` is not the one the journal was written against, so the journal is
-    set aside rather than replayed onto it."""
-    sig = _embed_cache_sig()
-    if sig is not None and sig == _EMBED_CACHE_MEMO["sig"] \
-            and _EMBED_CACHE_MEMO["data"] is not None:
-        return _EMBED_CACHE_MEMO["data"]
-    bak = EMBED_CACHE.with_name(EMBED_CACHE.name + ".bak")
-    for f in (EMBED_CACHE, bak):
-        if not f.exists():
-            continue
-        try:
-            data = json.loads(f.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, OSError) as e:
-            log(f"Embed cache unreadable ({f.name}): {e}")
-            continue
-        if isinstance(data, dict):
-            if f is not EMBED_CACHE:
-                log("Primary embed cache corrupt - recovered from .bak")
-                _set_aside_journal("the primary snapshot was unreadable and .bak was loaded")
-            else:
-                data = _replay_journal(data)
-                sig = _embed_cache_sig()         # a set-aside journal changed it
-                if sig is not None:
-                    _EMBED_CACHE_MEMO["sig"], _EMBED_CACHE_MEMO["data"] = sig, data
-            return data
-    if EMBED_CACHE.exists():
+    bak = path.with_name(path.name + ".bak")
+    bak_stamp = _cache_path_stamp(bak)
+    data, _ = _read_cache_snapshot(bak, bak_stamp)
+    if (bak_stamp != _cache_path_stamp(bak) or sig != _cache_pair_stamp(path, journal)
+            or path != EMBED_CACHE):
+        raise CacheReadUnavailable("Cache generation changed during backup recovery")
+    if data is not None:
+        log("Primary embed cache corrupt - recovered from .bak")
+        if journal_stamp is not None:
+            log("Embed cache journal ignored: the primary snapshot was unreadable and .bak was loaded")
+        return data
+    if primary_error is not None:
+        raise primary_error
+    if primary_stamp is not None:
         log("Embed cache corrupt and no valid .bak - semantic recall DISABLED "
             "until `embed_index.py --rebuild`")
     return {}
+
+
+def load_embed_cache() -> dict:
+    """Borrow a warm cache or capture a snapshot with its compatible journal prefix."""
+    last_error = None
+    for _ in range(3):
+        path = EMBED_CACHE
+        journal = _journal_path(path)
+        try:
+            sig = _cache_pair_stamp(path, journal)
+            memo = _EMBED_CACHE_MEMO
+            if sig[1] is not None and sig == memo["sig"]:
+                data = memo["data"]
+                if data is not None and path == EMBED_CACHE:
+                    return data
+            return _load_cache_generation(path, journal, sig)
+        except (CacheReadUnavailable, OSError) as e:
+            # A retained traceback would also retain the rejected parsed snapshot.
+            last_error = f"{type(e).__name__}: {e}"
+    raise CacheReadUnavailable(f"Cache read unavailable after three attempts: {last_error}")
 
 
 def save_embed_cache(cache: dict, *, put: dict | None = None, delete=None) -> bool:
@@ -1634,6 +1741,10 @@ def save_embed_cache(cache: dict, *, put: dict | None = None, delete=None) -> bo
     is folded on the next hinted save. `cache` is always the whole in-memory state: it is what a
     fold writes and what the memo holds."""
     hinted = put is not None or delete is not None
+    if not _cache_generation_safe():
+        log("Embed cache save refused: the current search generation is incomplete")
+        _forget_memo()
+        return False
     # An empty cache is the truth, not a transient read failure, when the caller NAMED its
     # deletions (hinted) or when it is the very dict load_embed_cache handed out from a good
     # snapshot and the caller emptied it by pops (the CONTRACT above: load, mutate, save). A
@@ -1659,9 +1770,10 @@ def save_embed_cache(cache: dict, *, put: dict | None = None, delete=None) -> bo
         if hinted and EMBED_CACHE.exists():
             jp = _journal_path()
             if jp.exists() and jp.stat().st_size > 0 and not _journal_on_this_snapshot():
-                # Written against another snapshot: appending would extend a journal no load
-                # will replay. The whole in-memory state goes down as a snapshot instead.
-                _set_aside_journal("it was written against another snapshot")
+                # A non-cooperating writer may have changed the journal after admission.
+                log("Embed cache save refused: journal no longer matches the snapshot")
+                _forget_memo()
+                return False
             else:
                 _journal_append(put or {}, delete)
                 if not _journal_fits():
@@ -1672,7 +1784,7 @@ def save_embed_cache(cache: dict, *, put: dict | None = None, delete=None) -> bo
                         # next save retries it. Snapshot and .bak are untouched (atomic replace).
                         log(f"Embed cache journal fold failed ({e}) - the records are in the "
                             f"journal; the fold is retried on the next save")
-                _EMBED_CACHE_MEMO["sig"], _EMBED_CACHE_MEMO["data"] = _embed_cache_sig(), cache
+                _publish_embed_cache(_embed_cache_sig(), cache)
                 return True
         _fold(cache)
         return True
@@ -1687,10 +1799,10 @@ def _fold(cache: dict) -> None:
     # prev=False: a 90 MB rebuildable cache earns no rollback copy (store_state).
     _save_json_generations(EMBED_CACHE, json.dumps(cache, ensure_ascii=False), prev=False)
     # The snapshot now holds everything the journal did. Removing the journal second means a
-    # crash between the two leaves a journal whose base is no longer this snapshot - set aside
-    # on the next load, never replayed twice.
+    # crash between the two leaves a journal whose base is no longer this snapshot, so a reader
+    # excludes it and never replays it twice.
     _journal_path().unlink(missing_ok=True)
-    _EMBED_CACHE_MEMO["sig"], _EMBED_CACHE_MEMO["data"] = _embed_cache_sig(), cache
+    _publish_embed_cache(_embed_cache_sig(), cache)
 
 
 def _journal_on_this_snapshot() -> bool:
@@ -1699,7 +1811,8 @@ def _journal_on_this_snapshot() -> bool:
         header = json.loads(first)
     except (OSError, ValueError):
         return False
-    return isinstance(header, dict) and header.get("base") == _snapshot_base()
+    return (isinstance(header, dict) and header.get("journal") == 1
+            and header.get("base") == _snapshot_base())
 
 
 def load_embed_meta() -> dict:
@@ -1714,11 +1827,13 @@ def load_embed_meta() -> dict:
     return d or {}
 
 
-def save_embed_meta(meta: dict):
+def save_embed_meta(meta: dict) -> bool:
     try:
         _save_json_generations(EMBED_META, json.dumps(meta, ensure_ascii=False))
+        return True
     except OSError as e:
         log(f"Embed meta save failed: {e}")
+        return False
 
 
 def cache_is_prefixed() -> bool:
@@ -1825,20 +1940,26 @@ def _scale_candidates(project: str, cross: bool = False, query: str | None = Non
         return None
 
 
-def sync_scale_index(records: dict | None = None, delete: list | None = None) -> None:
+def sync_scale_index(records: dict | None = None, delete: list | None = None) -> bool:
     """Keep the SQLite accelerator current: build it from the cache if missing,
     else upsert `records` (stem->record) and delete `delete` stems. Derived &
-    rebuildable, so any failure is logged and swallowed - the JSON cache remains
-    the source of truth and retrieval falls back to it."""
+    rebuildable. The JSON cache remains the source of truth; a failed index update
+    is logged and returned to callers so they can report incomplete publication."""
     idx = _scale_index()
     if not idx:
-        return
+        return True
     try:
+        if delete and not records:
+            # Stem deletion needs no vector decoding or full rebuild, and must
+            # also prune a graph-only index without creating a missing database.
+            if idx.db_path().is_file():
+                idx.delete(delete)
+            return True
         if idx.index_exists():
             meta = idx.index_meta()
             if meta is None or meta.get("vec_format") != idx.VEC_FORMAT:
                 idx.build()        # present but stale/unstamped pack format → full rebuild
-                return
+                return True
             if records:
                 idx.upsert(records)
                 idx.upsert_graph(list(records))   # F4: keep the entity/relation graph rows current
@@ -1850,8 +1971,10 @@ def sync_scale_index(records: dict | None = None, delete: list | None = None) ->
             # supersede firing before its replacement note is on disk) would snapshot a partial
             # store and leave a stale graph index live. The next note write builds it complete.
             idx.build()
+        return True
     except Exception as e:
         log(f"scale-index sync skipped: {e}")
+        return False
 
 
 def rebuild_scale_index() -> None:
@@ -1866,28 +1989,3 @@ def rebuild_scale_index() -> None:
         idx.build()
     except Exception as e:
         log(f"scale-index rebuild skipped: {e}")
-
-
-def _retrieval_candidates(project: str, cross: bool, cache: dict | None,
-                          query: str | None = None):
-    """Unified candidate source for the rankers: the SQLite index when present
-    (no whole-cache parse - audit C2; FTS-prefiltered on large projects - P1), else
-    the in-memory/JSON cache (small stores, or a passed-in cache the caller holds)."""
-    rows = _scale_candidates(project, cross=cross, query=query)
-    if rows is not None:
-        return rows
-    if cache is None:
-        cache = load_embed_cache()
-    # vec-less (text-only) records STAY candidates: update_embeddings deliberately
-    # stores them when the embedder is down so notes remain lexically recallable via
-    # BM25. The old isinstance(vec, list) filter silently dropped exactly those notes
-    # whenever retrieval fell back to the JSON cache (review 2026-08 A3); the SQLite
-    # path has always included them.
-    if cross:
-        return [(s, r) for s, r in cache.items()
-                if isinstance(r, dict)
-                and r.get("project") and r.get("project") != project]
-    return [(s, r) for s, r in cache.items()
-            if isinstance(r, dict) and r.get("project") == project]
-
-

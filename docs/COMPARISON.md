@@ -1,8 +1,17 @@
 # Nevertwice vs the field (2025-2026)
 
-How Nevertwice compares to current long-term-memory systems for agents, and what to
+How Nevertwice compares to surveyed long-term-memory systems for agents, and what to
 borrow from each. Vendor benchmark numbers are self-published and mutually disputed;
 the load-bearing sources here are the cited papers and docs.
+
+**Review update:** the v3 results below are a historical development pilot, measured
+before the evidence-integrity and episodic-durability repairs. They have not been
+remeasured on the repaired engine and do not establish a general ranking. S1 reuses
+five questions across budgets; S4 contains questions from one conversation. The
+[release review](RELEASE_REVIEW.md) explains development reuse and provenance limits.
+The vendor matrix and repository activity further down are dated snapshots, not a
+fresh survey. In particular, current Nevertwice extraction selects cloud automatically
+when a supported key is present; `NEVERTWICE_CLOUD=none` selects local extraction.
 
 ## Campaign v3 head-to-head (2026-10-26, hash-pinned corpora)
 
@@ -11,7 +20,7 @@ question set. One frozen reader and judge, one embedder, one injection cap.
 [Full report](../research/v3/REPORT-V3-STAGE-D-RU.md).
 
 <!-- comparison:v3-stage-d -->
-<img src="v3-scoreboard.svg" alt="Campaign v3 scoreboard comparing Nevertwice v3.0 against Mem0 2.2.0, LangMem 0.0.30, Graphify 0.9.93, and Claude Code Memory 2.1.304 on LongMemEval S1 and LoCoMo S4, plus token economy and nevertwice-embed v2 results." width="880">
+<img src="v3-scoreboard.svg" alt="Historical development pilot before the evidence-integrity repair. The table separates answer correctness, token F1 and writer prompt tokens; independent remeasurement is pending." width="880">
 
 | System | S1 Point B | S1 Point K | S1 Point V | S4 LoCoMo | S4 token F1 | S4 calls | S4 write tokens |
 |---|---|---:|---:|---:|---:|---:|---:|

@@ -44,11 +44,12 @@ print("\n- newer information wins -")
 seg = src.split("_carried.items()")[1][:400]
 check("carried fields use setdefault, so a fresh value is not overwritten",
       "setdefault" in seg)
+prior_read = "_read_frontmatter(absorb_into.read_text"
 check("the carry reads the absorb target, not an arbitrary note",
-      "_read_frontmatter_file(absorb_into)" in src)
+      prior_read in src)
 
 print("\n- a corrupt prior cannot lose the new note -")
-seg2 = src.split("_read_frontmatter_file(absorb_into)")[1][:300]
+seg2 = src.partition(prior_read)[2][:300]
 check("the prior read is guarded", "except Exception" in seg2)
 
 print(f"\nabsorb preservation: {len(RUN) - len(FAILED)} passed, {len(FAILED)} failed")

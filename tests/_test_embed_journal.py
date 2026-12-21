@@ -7,8 +7,8 @@ linear in the store (the auditor's probe: 13.0 MB at 500 notes, 51.8 MB at 2,000
 its format - the snapshot `.embeddings_cache.json` is what every existing store and reader has - and
 gains an append-only journal beside it: a capture appends its records, and the journal is folded
 into the snapshot once it passes max(4 MiB, a tenth of the snapshot). A journal is written against
-one snapshot (its size, mtime and a hash of both ends); a journal whose snapshot was rewritten by
-anything else is set aside, never replayed onto a snapshot it does not describe.
+one snapshot (its size, mtime and a hash of both ends). A reader ignores a foreign journal.
+A cooperating writer refuses publication and preserves it in place for inspection.
 
 What this suite holds it to, the auditor's acceptance for B3:
   (1) a one-note save leaves the snapshot's bytes untouched, and what it appends does not grow
@@ -222,13 +222,33 @@ check("... and loses no record, the one in flight included", "a" in c and "b" in
 
 fresh(50)
 one_note_save("ghost", 3)
+foreign_journal = journal().read_bytes()
 m._save_json_generations(m.EMBED_CACHE, json.dumps({f"s{i}": rec(i) for i in range(40)}), prev=False)
 cold()                                          # an older writer rewrote the snapshot underneath
 c = m.load_embed_cache()
 check("a journal written against another snapshot is not replayed onto this one",
       "ghost" not in c and len(c) == 40, str(len(c)))
-stale = sorted(p.name for p in m.EMBED_CACHE.parent.glob(m.EMBED_CACHE.name + ".journal.stale-*"))
-check("... it is set aside, named, not deleted", len(stale) == 1 and not journal().exists(), str(stale))
+stale_pattern = m.EMBED_CACHE.name + ".journal.stale-*"
+reader_preserved = (journal().is_file() and journal().read_bytes() == foreign_journal
+                    and not list(m.EMBED_CACHE.parent.glob(stale_pattern)))
+check("reading leaves the foreign journal at its original path with the same bytes", reader_preserved)
+
+if not m.acquire_lock(timeout_s=4):
+    raise RuntimeError("Could not acquire the disposable vault writer lock")
+try:
+    cache = m.load_embed_cache()
+    cache["recovered"] = rec(4)
+    saved = m.save_embed_cache(cache, put={"recovered": cache["recovered"]})
+finally:
+    m.release_lock()
+stale = sorted(m.EMBED_CACHE.parent.glob(stale_pattern))
+check("a cooperating writer refuses publication and preserves the foreign journal in place",
+      reader_preserved and saved is False and not stale and journal().read_bytes() == foreign_journal,
+      str([p.name for p in stale]))
+cold()
+c = m.load_embed_cache()
+check("the replacement snapshot stays unchanged and the refused record is absent",
+      c == {f"s{i}": rec(i) for i in range(40)}, str(len(c)))
 
 print("\n- the base catches a same-length rewrite of the middle, and appends are fsync'd -")
 fresh(20)                                        # ~400 kB: its middle is outside both 64 KiB ends
@@ -301,7 +321,12 @@ m.save_embed_cache(cache, put={"2026-09-25-b3-mistake-retired-one": cache["2026-
 synced.clear()
 with mock.patch.object(m, "save_embed_cache", lambda *a, **k: False), \
         mock.patch.object(m, "sync_scale_index", lambda **k: synced.append(k)):
-    m.supersede_note(note, "2026-09-25-b3-mistake-newer")
+    try:
+        m.supersede_note(note, "2026-09-25-b3-mistake-newer")
+        partial_reported = False
+    except m.CacheWriteUnavailable:
+        partial_reported = True
+check("supersede_note: a failed cache save reports incomplete publication", partial_reported)
 check("supersede_note: a vector that could not be removed keeps its index row", synced == [], str(synced))
 
 print("\n- the journal is folded, and a failed save never leaves memory ahead of the disk -")

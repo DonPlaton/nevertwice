@@ -27,6 +27,7 @@ Two invariants, and the second is what makes the first worth anything:
 """
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import os
 import re
@@ -45,6 +46,9 @@ import memory_hook as m  # noqa: E402
 
 import _golden_store as G  # noqa: E402
 from _sandbox import make_sandbox  # noqa: E402
+
+# This fixture verifies coding behavior; auto has separate transport/domain tests.
+os.environ["NEVERTWICE_EXTRACT_MODE"] = "code"
 
 P = F = 0
 PROJ_DIR = str(Path(tempfile.gettempdir()) / "golden_proj")
@@ -177,7 +181,37 @@ def run_corpus(store: Path) -> dict:
 
     project = m.derive_project_from_cwd(PROJ_DIR)
 
-    # the sleep-time half: whatever the write path left contested goes past the guards to a verdict
+    # The fixed corpus authorizes this version upgrade explicitly. Seed the
+    # persisted deferred claim at the maintenance boundary, keeping the
+    # historical same-title inputs and the existing judge/guard canaries.
+    title = "production database version"
+    old = m.typed_stem("2026-03-01", project, "decision", title)
+    new = m.typed_stem("2026-03-05", project, "decision", title)
+    older = store / "Decisions" / f"{old}.md"
+    newer = store / "Decisions" / f"{new}.md"
+    assert m._read_frontmatter_file(older).get("contested") == [new]
+    # Build the pin from the fixed fixture statements and scope. The production
+    # payload matcher and digest helper are part of what this proof exercises.
+    def fixture_digest(path, marker, day):
+        desc = TABLE[marker]["decisions"][0]["description"]
+        payload = f"# 🎯 {title}\n\n{desc}"
+        fields, body = m._read_frontmatter(path.read_text(encoding="utf-8"))
+        assert (fields.get("project"), fields.get("type")) == (project, "decision")
+        assert body.lstrip("\n").startswith(payload + f"\n\n**Project:** [[{project}]]\n**Date:** {day}\n")
+        material = json.dumps([project, "decision", payload], ensure_ascii=False, separators=(",", ":"))
+        return sha256(material.encode("utf-8")).hexdigest()
+
+    older_digest = fixture_digest(older, "GS-DB-OLD", "2026-03-01")
+    newer_digest = fixture_digest(newer, "GS-DB-NEW", "2026-03-05")
+    claim = f"{older_digest}:{newer_digest}"
+    text = newer.read_text(encoding="utf-8")
+    m.write_atomic(newer, m._stamp_frontmatter(
+        text, {"replacement_candidates": [old], "replacement_payloads": {old: claim}}))
+    seeded = m._read_frontmatter_file(newer)
+    assert seeded.get("replacement_candidates") == [old]
+    assert seeded.get("replacement_payloads") == {old: claim}
+
+    # The explicitly authorized pair goes through the real judge and guards.
     contested_before = len(m._iter_contested(project))
     try:
         cm = m._sibling("consolidate_memory")
@@ -218,7 +252,7 @@ def run_corpus(store: Path) -> dict:
             for day in ("2026-03-03", "2026-03-06")}
 
     served = {q: payload(q) for q in queries}
-    return G.snapshot(store, {
+    snapshot = G.snapshot(store, {
         "recall": recall, "served": served,
         "served_chars": {q: sum(len(x) for x in v) for q, v in served.items()},
         "as_of": asof,
@@ -226,6 +260,27 @@ def run_corpus(store: Path) -> dict:
         "adjudication": adjudication,
         "guard": guard_out,
     })
+
+    # Verify both consumed authority fields and the retirement before omitting
+    # these two exact empty frontmatter lines from this note's historical hash.
+    fields = m._read_frontmatter_file(newer)
+    assert fields.get("replacement_candidates") == [] and fields.get("supersedes") == [old]
+    assert fields.get("replacement_payloads") == {}
+    archived = store / "Decisions" / "Superseded" / older.name
+    assert not older.exists() and archived.is_file()
+    assert m._read_frontmatter_file(archived).get("superseded_via") == "judge"
+    text = newer.read_text(encoding="utf-8")
+    empty_authority = ("replacement_candidates: []", "replacement_payloads: {}")
+    header, sep, body = text[4:].partition("\n---")
+    assert text.startswith("---\n") and sep
+    header_lines = header.split("\n")
+    assert all(header_lines.count(line) == 1 for line in empty_authority)
+    canonical_header = "\n".join(line for line in header_lines if line not in empty_authority)
+    canonical = "---\n" + canonical_header + sep + body
+    rel = newer.relative_to(store).as_posix()
+    assert rel in snapshot["files"]
+    snapshot["files"][rel] = sha256(G.mask(canonical, store).encode("utf-8")).hexdigest()[:16]
+    return snapshot
 
 
 #: The sandbox of the LAST run, kept so a fixture mismatch can print what actually differs.
@@ -311,7 +366,7 @@ else:
 #: matches, the proof never entered that function and certifies nothing about it.
 CANARIES = ("_same_fact_verdict", "_replacement_guard", "as_of", "_same_replacement")
 
-if "--no-canary" in sys.argv:
+if F or "--no-canary" in sys.argv:
     print()
     print(f"golden store: {P} passed, {F} failed")
     sys.exit(1 if F else 0)

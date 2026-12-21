@@ -33,7 +33,8 @@ Requirement -> section map (every check's name starts with its A6 id):
           and `api.format_note()` / `api.recall()` output carry the current value AND a
           compact `[Prior 2023-07-10: ...4 painting projects...]` line, so the reader gets
           both without another LLM call;
-        - the same holds when a same-session re-write ABSORBS the earlier note in place.
+        - the same holds when a same-session re-write explicitly supersedes the earlier
+          note and ABSORBS it in place.
 
   A6.4  episodic.extract_episodic_chunks(transcript, session_date, session_id)
         - multi-turn transcripts split into non-empty chunks of at most 600 characters;
@@ -496,11 +497,11 @@ def _a63(_vault):
           "5 painting projects" in formatted
           and PRIOR_RE.search(formatted) is not None, repr(formatted))
 
-    # Absorb: a same-session re-write with a different description is refreshed in place.
+    # Absorb: an explicit same-session replacement refreshes the note in place.
     stem_a, _ = _write_and_embed(A63_ABSORB_TITLE, A63_ABSORB_DESC1, A63_DAY1,
                                  session="sess-a63")
     stem_b, _ = _write_and_embed(A63_ABSORB_TITLE, A63_ABSORB_DESC2, A63_DAY1,
-                                 session="sess-a63")
+                                 supersedes=A63_ABSORB_TITLE, session="sess-a63")
     check("A6.3.12 an absorbed re-write reuses the note's stem",
           bool(stem_a) and stem_a == stem_b, f"{stem_a!r} -> {stem_b!r}")
     if not stem_a or stem_a != stem_b:

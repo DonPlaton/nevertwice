@@ -27,6 +27,7 @@ so a run is resumable and re-scoring is instant. Needs the embedding cache from
 embeddings). Research dep: none beyond the package (reuses longmem_eval + memory_hook).
 """
 import collections
+import os
 import json
 import sys
 import time

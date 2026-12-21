@@ -12,6 +12,7 @@ owner store that is a quarter of the knowledge. Pure logic + disk; no LLM, no em
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -87,8 +88,11 @@ folder = m.VAULT / m.TYPE_FOLDER["decision"]
 s_old = m.write_typed_note("Decisions", {"title": "cache backend", "description": "use redis for the cache"},
                            "proj", "2026-01-01", ["t"], "decision")
 _archive(s_old, "decision")
-s_new = m.write_typed_note("Decisions", {"title": "cache backend", "description": "use memcached for the cache"},
-                           "proj", "2026-09-10", ["t"], "decision")
+with patch.object(m, "EXPLICIT_RETIRE", "judge"):
+    s_new = m.write_typed_note("Decisions",
+                              {"title": "audited cache backend", "description": "use memcached for the cache",
+                               "supersedes": "cache backend"},
+                              "proj", "2026-09-10", ["t"], "decision")
 live_now = folder / f"{s_new}.md"
 arch_old = folder / "Archive" / f"{s_old}.md"
 check("the replacement is live", live_now.exists() and s_new != "")

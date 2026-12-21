@@ -293,8 +293,8 @@ print("\n- and the inventory is pinned, so new pins cannot arrive unnoticed -")
 #: v2_3axis_eval.json, the nevertwice-embed v2 3-axis LoRA r=4 + Matryoshka evaluation artifact (its keys
 #: are metrics and per-axis rows, none pin-named). Diffed with this file's own walk() against e47a0d6:
 #: none lost (196 -> 197 artifacts; 309 kinds over 394 values, both unchanged).
-check("the number of pinned artifacts has not moved", len(artifacts) == 197, str(len(artifacts)))
-check("and the number of pin KINDS has not moved", len(kinds) == 309,
+check("the number of pinned artifacts has not moved", len(artifacts) == 200, str(len(artifacts)))
+check("and the number of pin KINDS has not moved", len(kinds) == 312,
       f"{len(kinds)} kinds over {len(pins)} values")
 
 print(f"\n{'ALL OK' if not FAILS else f'{FAILS} FAILED'}")

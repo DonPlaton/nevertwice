@@ -345,6 +345,9 @@ TOOLS = [
 # perfectly-good note titled "failed deployment pattern" was returned as an error.
 # Printing is forbidden here (stdout carries only JSON-RPC).
 
+_CACHE_UNAVAILABLE_MESSAGE = "Memory cache temporarily unavailable. Retry shortly."
+
+
 def _tool_memory_search(args: dict) -> tuple[str, bool]:
     query = (args.get("query") or "").strip()
     if not query:
@@ -355,8 +358,11 @@ def _tool_memory_search(args: dict) -> tuple[str, bool]:
     except (TypeError, ValueError):
         k = 8
     rerank = True if args.get("rerank") else None
-    results, mode = memory_search.search_core(query, project, max(1, min(k, 25)),
-                                              rerank=rerank)
+    try:
+        results, mode = memory_search.search_core(query, project, max(1, min(k, 25)),
+                                                  rerank=rerank)
+    except m.CacheReadUnavailable:
+        return _CACHE_UNAVAILABLE_MESSAGE, True
     if mode == "empty":
         return "Memory index is empty - run embed_index.py first.", False
     if not results:
@@ -433,6 +439,8 @@ def _tool_memory_ingest(args: dict) -> tuple[str, bool]:
     try:
         r = _api.capture_session(text, project=m.slug_project(project), agent=agent,
                                  session_id=sid, trigger="mcp-ingest")
+    except m.CacheReadUnavailable:
+        return _CACHE_UNAVAILABLE_MESSAGE, True
     except (RuntimeError, ValueError) as exc:
         return f"error: {exc}", True
     except Exception as exc:

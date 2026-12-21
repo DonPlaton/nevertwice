@@ -4,8 +4,9 @@
 * F-R1: a synthetic trajectory (real key names from j4: task, trajectory of {action, observation, turn_idx}, num_turns,
   episode_id, qa_pairs) renders to exactly: user(task), then per step assistant tool_use Bash {command} and user
   tool_result; no reasoning is synthesised; qa_pairs, success, task_type, domain, total_tokens are not rendered;
-* F-R2: nevertwice's own read_transcript over the file yields USER <task>, one TOOL[Bash] line per step in order, no
-  observation text, every line <= MAX_MESSAGE_CHARS + its prefix, and the unit dir and ingest time as cwd/timestamp;
+* F-R2: nevertwice's own read_transcript over the file yields USER <task>, one TOOL[Bash] line per step in order,
+  one bounded tool-result JSON line after each action, every line <= MAX_MESSAGE_CHARS + its prefix, and the unit
+  dir and ingest time as cwd/timestamp;
   a raw U+2028 inside a command stays inside its line and reaches the reader whole;
 * F-R3: every event carries the unit dir and the one ingest time;
 * refusals: a None action or observation (by name), turn_idx out of order, num_turns != len, a step with other keys,
@@ -105,11 +106,20 @@ with tempfile.TemporaryDirectory(prefix="v3render_") as td:
     check("one TOOL[Bash] line per step, in order", len(tool_lines) == 3 and '"ls -la"' in tool_lines[0]
           and "grep" in tool_lines[1], str(tool_lines[:2]))
     check("a raw U+2028 inside a command stays inside its line and reaches the reader whole",
-          "a\u2028b" in tool_lines[1] and len(lines) == 4, repr(tool_lines[1][:60]))
+          "a\u2028b" in tool_lines[1] and len(lines) == 1 + 2 * len(REC["trajectory"]), repr(tool_lines[1][:60]))
     check("the file holds the RAW U+2028 bytes (e2 80 a8), not a JSON escape - the reader's raw path is what is tested",
           b"\xe2\x80\xa8" in raw and b"\\u2028" not in raw)
-    check("no observation text reaches the reader (tool_result is dropped)", OBS not in got["body"]
-          and "no match" not in got["body"])
+    observation_lines = lines[2::2]
+    try:
+        observations = [json.loads(ln.removeprefix("tool: ")) for ln in observation_lines if ln.startswith("tool: ")]
+    except json.JSONDecodeError:
+        observations = []
+    check("each action is followed by its exact bounded tool-result JSON observation",
+          lines[1::2] == tool_lines and len(observation_lines) == len(REC["trajectory"])
+          and observations == [{"tool_use_id": t["tool_use_id"], "is_error": None,
+                                "content": step["observation"], "truncated": False}
+                               for t, step in zip(tr, REC["trajectory"], strict=True)]
+          and all(len(ln.removeprefix("tool: ")) <= m.MAX_MESSAGE_CHARS for ln in observation_lines))
     check("every line is capped at MAX_MESSAGE_CHARS plus its prefix",
           all(len(ln) <= m.MAX_MESSAGE_CHARS + len("TOOL[Bash]: ") for ln in lines)
           and len(tool_lines[2]) == m.MAX_MESSAGE_CHARS + len("TOOL[Bash]: "), str(len(tool_lines[2])))

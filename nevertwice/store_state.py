@@ -182,3 +182,76 @@ def _save_json_generations(path: Path, text: str, prev: bool = True) -> None:
         pass                                           # a rollback copy is never worth failing a save
     write_atomic(path, text)
     write_atomic(path.with_name(path.name + ".bak"), text)
+
+
+# Candidate addition to store_state.py. Callers serialize threads in one process.
+_GATE_FDS = set()
+
+
+def _close_inherited_gate_fds() -> None:
+    for fd in tuple(_GATE_FDS):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    _GATE_FDS.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_inherited_gate_fds)
+
+
+class FileGate:
+    """Short kernel gate on a persistent path; never unlink the gate file.
+
+    Callers serialize their threads. POSIX record locks are process-owned and
+    not inherited across fork; Windows byte locks are released by handle close.
+    A dead process therefore cannot leave a permanently held gate.
+    """
+    def __init__(self, path: Path, timeout_s: float = 0):
+        self.path, self.timeout_s, self.fd, self.pid = path, timeout_s, None, None
+
+    def __enter__(self):
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        _GATE_FDS.add(fd)
+        deadline = time.monotonic() + self.timeout_s
+        try:
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+        except BaseException:
+            _GATE_FDS.discard(fd)
+            os.close(fd)
+            raise
+        self.fd = fd
+        self.pid = os.getpid()
+        return self
+
+    def __exit__(self, typ, value, traceback):
+        if self.pid != os.getpid():
+            self.fd = None  # inherited descriptors were closed by the fork callback
+            return
+        fd, self.fd = self.fd, None
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(fd, fcntl.LOCK_UN, 1)
+        finally:
+            _GATE_FDS.discard(fd)
+            os.close(fd)
+
+

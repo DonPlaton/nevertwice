@@ -1,5 +1,11 @@
 # Benchmarks & real-task evaluation
 
+> **Current status (2026-10-30):** the repaired-engine comparison completed its
+> approved matrix. General superiority is **INCONCLUSIVE**.
+> Read the [current results and limits](remeasurement-2026-10-30/README.md) and
+> [repair/accounting history](REMEASUREMENT.md). The older tables below remain historical;
+> campaign v3 used development cases before the fixes and is not independent confirmation.
+
 <!-- benchmarks.png is not shown until campaign v3: its generator refuses withdrawn claims, and
      every panel it draws is withdrawn now - the latency panel since 2026-09-19 (a timing is
      published only from an idle-machine run), supersession and poisoning since the stage-D
@@ -27,7 +33,7 @@ of 2026-09-11.
 `python tools/check_freshness.py --list-stale` lists every number that is still withdrawn and the
 gate that blocks re-measuring it.
 
-## Campaign v3 & nevertwice-embed v2 (2026-10-26)
+## Historical campaign v3 & nevertwice-embed v2 (2026-10-26)
 
 ```text
 Stand / Axis                         Nevertwice v3 (A6.7)    Mem0 v2        LangMem v0     Graphify v0_9_93   Claude Code v2
@@ -331,8 +337,9 @@ Read honestly, both directions:
 
 ### Distillation A/B: the real mechanism, measured (the net flips positive)
 
-Nevertwice never stores raw sessions; it stores **distilled notes**. We measured that lever directly:
-distil each retrieved session into a compact note via local Ollama, then recompute the net
+Current Nevertwice stores **distilled notes and dated, role-tagged source episodes**.
+This historical experiment isolated distillation: distil each retrieved session into
+a compact note via local Ollama, then recompute the net
 (`research/token_ab.py --distill`). On a question sample the distiller compressed the retrieved
 sessions by more than an order of magnitude, and the per-hit cost collapsed:
 

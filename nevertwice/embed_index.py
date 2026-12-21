@@ -47,12 +47,6 @@ def main():
                   "NEVERTWICE_EMBED_PROVIDER=ollama", file=sys.stderr)
         sys.exit(1)
     rebuild = "--rebuild" in sys.argv
-    if not rebuild and not m.embed_cache_usable():
-        # provider/model changed since the cache was built → old vectors live in a
-        # different space; an incremental run would mix them, so force a full rebuild
-        print(f"[embed_index] embedder changed to {m.embed_signature()} - forcing "
-              "--rebuild (old vectors are in a different space)", file=sys.stderr)
-        rebuild = True
     # single-writer lock around the whole cache read-modify-write, matching
     # consolidate_memory.py --apply (which locks the SAME .embeddings_cache.json). Without it
     # the two racing on one vault corrupted the cache: embed_index finished on a stale pre-merge
@@ -63,7 +57,17 @@ def main():
         print("[embed_index] vault lock busy - another writer is active; aborting", file=sys.stderr)
         sys.exit(2)
     try:
-        _run_embed(rebuild)
+        # Validate the generation we own: a preceding writer may have changed
+        # provider/model while this process waited for the same vault lock.
+        if not rebuild and not m.embed_cache_usable():
+            print(f"[embed_index] embedder changed to {m.embed_signature()} - forcing "
+                  "--rebuild (old vectors are in a different space)", file=sys.stderr)
+            rebuild = True
+        try:
+            _run_embed(rebuild)
+        except m.CacheWriteUnavailable as exc:
+            print(f"[embed_index] {exc}", file=sys.stderr)
+            sys.exit(3)
     finally:
         m.release_lock()
 
@@ -81,11 +85,26 @@ def _checkpoint(cache: dict, rebuild: bool, stage_fp: Path) -> None:
         except OSError:
             pass
     else:
-        m.save_embed_cache(cache)
+        if m.save_embed_cache(cache) is False:
+            raise m.CacheWriteUnavailable("Search cache update is incomplete; preserve memory files and inspect storage.")
 
 
 def _run_embed(rebuild: bool):
-    cache = {} if rebuild else m.load_embed_cache()
+    old_cache = m.load_embed_cache()
+    if not m._cache_generation_safe():
+        raise m.CacheWriteUnavailable("Search cache is incomplete; preserve memory files and inspect storage.")
+    # Validate canonical evidence and export legacy cache-only episodes BEFORE
+    # staging a new generation. Invalid sources/write failures leave live indexes
+    # intact. A source deliberately deleted by its owner is never resurrected.
+    episode_store = m._sibling("episodic_store")
+    episode_sources = episode_store.preserve_legacy(m.VAULT, old_cache,
+                                                   episode_store.load(m.VAULT))
+    cache = {} if rebuild else old_cache.copy()
+    if not rebuild:
+        for stem, entry in old_cache.items():
+            if (stem.startswith("episode-") and isinstance(entry, dict)
+                    and entry.get("episode_source") and stem not in episode_sources):
+                cache.pop(stem, None)
     stage_fp = m.EMBED_CACHE.with_name(m.EMBED_CACHE.name + ".rebuild")
     # On rebuild we (re)embed everything with the configured prefix mode; on an
     # incremental run we MATCH whatever the existing cache already uses so query
@@ -163,6 +182,32 @@ def _run_embed(rebuild: bool):
                 cache[stem] = entry
                 print(f"  [warn] no embedding for {stem} (stored text-only)",
                       file=sys.stderr)
+    for stem, source_entry in episode_sources.items():
+        if "source_fragment" in source_entry:
+            cache[stem] = {k: v for k, v in source_entry.items() if k != "source_fragment"}
+            cache[stem]["ntype"] = episode_store.FRAGMENT_TYPE
+            continue
+        current = cache.get(stem)
+        if isinstance(current, dict) and current.get("vec") and all(
+                current.get(k) == source_entry.get(k) for k in ("title", "desc", "prevention")):
+            # Provenance/context changes do not alter embedding input. The public
+            # entrypoint validates the embedding space before this incremental
+            # worker runs; a forced full rebuild has an empty current generation.
+            cache[stem] = {**source_entry, "vec": current["vec"]}
+            skipped += 1
+            continue
+        entry = dict(source_entry)
+        text = f"{entry['title']}\n{entry['desc']}\n{entry['prevention']}".strip()
+        vec = m.embed_text(text, kind=kind, project=entry["project"])
+        if vec:
+            entry["vec"] = vec
+            added += 1
+        else:
+            failed += 1
+            print(f"  [warn] no embedding for {stem} (stored text-only)", file=sys.stderr)
+        cache[stem] = entry
+        if vec and added % 25 == 0:
+            _checkpoint(cache, rebuild, stage_fp)
     if rebuild and failed and failed >= added:
         # The embedder died mid-rebuild: swapping in a mostly-empty cache would make
         # every unreached note invisible to retrieval AND rebuild SQLite from the
@@ -176,7 +221,15 @@ def _run_embed(rebuild: bool):
         except OSError:
             pass
         sys.exit(3)
-    m.save_embed_cache(cache)
+    if not cache:
+        # An intentionally empty rebuild/deletion is different from a failed load.
+        # Name the deletions through the existing cache API; keep its empty-save
+        # protection intact for callers that have no such evidence or intent.
+        saved = m.save_embed_cache(cache, delete=list(old_cache))
+    else:
+        saved = m.save_embed_cache(cache)
+    if saved is False:
+        raise m.CacheWriteUnavailable("Search cache update is incomplete; preserve memory files and inspect storage.")
     try:
         stage_fp.unlink(missing_ok=True)
     except OSError:
@@ -184,7 +237,8 @@ def _run_embed(rebuild: bool):
     meta = m.load_embed_meta()
     meta["model"] = m.embed_signature()
     meta["prefixed"] = prefixed
-    m.save_embed_meta(meta)
+    if m.save_embed_meta(meta) is False:
+        raise m.CacheWriteUnavailable("Search cache metadata was not saved; inspect the storage before retrying.")
     # rebuild the SQLite scale index so the retrieval hot path reflects the
     # refreshed cache (audit C2/C3) - derived & rebuildable, failures are ignored
     m.rebuild_scale_index()

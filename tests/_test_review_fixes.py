@@ -24,6 +24,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -190,14 +191,13 @@ try:
         "title": "deterministic qr generation with verification",
         "description": "produce qr deterministically, verify by decode-back"},
         "proj", "2026-08-18", ["t"], "pattern", session_stem_="sess-B")
-    check("the twin retires instead of standing as a second truth",
-          not (m.VAULT / "Patterns" / f"{s_old}.md").exists()
-          and (m.VAULT / "Patterns" / "Superseded" / f"{s_old}.md").exists())
+    check("a paraphrased candidate remains live when replacement is not proven lossless",
+          (m.VAULT / "Patterns" / f"{s_old}.md").exists()
+          and not (m.VAULT / "Patterns" / "Superseded" / f"{s_old}.md").exists())
     fm, _ = m._read_frontmatter((m.VAULT / "Patterns" / f"{s_new}.md")
                                 .read_text(encoding="utf-8"))
-    check("the survivor records the supersession", s_old in (fm.get("supersedes") or []))
-    check("recurrence carries forward (the lesson RECURS, not fragments)",
-          int(fm.get("recurrence") or 0) >= 2)
+    check("the new note does not claim a supersession", s_old not in (fm.get("supersedes") or []))
+    check("separate candidates do not mix recurrence", int(fm.get("recurrence") or 1) == 1)
 
     # distinct lesson (orthogonal vector) must NOT be gated
     m.save_embed_cache({s_new: {"vec": VEC_A, "ntype": "pattern", "project": "proj",
@@ -250,7 +250,7 @@ sB = m.write_typed_note("Mistakes", {"title": "tau restore missing",
                         "proj", "2026-08-18", ["t"], "mistake", session_stem_="sess-two")
 # K8 (2026-09-16): the two statements are in other words and carry no literal, so the write path
 # cannot prove them the same lesson - the second session is a contested SIBLING ('-2'), both stay
-# live and served, and the recurrence merges when the sleep-time judge rules `replaces`
+# live and served. A separate authorized case below tests recurrence at retirement.
 check("the second session is a contested '-2' sibling, the first statement still live (K8)",
       sB == f"{sA}-2" and (m.VAULT / "Mistakes" / f"{sA}.md").exists()
       and (m.VAULT / "Mistakes" / f"{sB}.md").exists())
@@ -258,14 +258,30 @@ fmA, _ = m._read_frontmatter((m.VAULT / "Mistakes" / f"{sA}.md").read_text(encod
 check("the earlier note is stamped contested with the sibling's stem", fmA.get("contested") == [sB])
 check("crash-retry of session two refreshes its own sibling, no third note",
       m.write_typed_note("Mistakes", {"title": "tau restore missing",
-                                      "description": "retry of session two"},
+                                      "description": "tau parameter lost on early stopping"},
                          "proj", "2026-08-18", ["t"], "mistake",
                          session_stem_="sess-two") == sB
       and not (m.VAULT / "Mistakes" / f"{sA}-3.md").exists())
 import consolidate_memory as cm   # noqa: E402
-adj = cm.adjudicate_contested(apply=True, has_llm=True, judge=lambda *a, **k: True)
-fmB, _ = m._read_frontmatter((m.VAULT / "Mistakes" / f"{sB}.md").read_text(encoding="utf-8"))
-check("after the judge's `replaces` the sibling carries both sessions (recurrence 2)",
+judge_calls = []
+cm.adjudicate_contested(apply=True, has_llm=True, judge=lambda *a: judge_calls.append(a) or True)
+check("the unauthorized sibling pair is still live after maintenance and is not judged",
+      not judge_calls and all((d / "Mistakes" / f"{stem}.md").exists() for stem in (sA, sB)))
+
+d = sandbox()
+sA = m.write_typed_note("Mistakes", {"title": "previous tau restore procedure",
+                                     "description": "tau not restored after early stop"},
+                        "proj", "2026-08-18", ["t"], "mistake", session_stem_="sess-one")
+with patch.object(m, "EXPLICIT_RETIRE", "judge"):
+    sB = m.write_typed_note("Mistakes", {"title": "audited tau restore procedure",
+                                         "description": "tau parameter lost on early stopping",
+                                         "supersedes": "previous tau restore procedure"},
+                            "proj", "2026-08-18", ["t"], "mistake", session_stem_="sess-two")
+    check("the explicit successor records one pending target until maintenance",
+          m._read_frontmatter_file(d / "Mistakes" / f"{sB}.md").get("replacement_candidates") == [sA])
+    adj = cm.adjudicate_contested(apply=True, has_llm=True, judge=lambda *a, **k: True)
+fmB, _ = m._read_frontmatter((d / "Mistakes" / f"{sB}.md").read_text(encoding="utf-8"))
+check("after the judge's `replaces` the explicit successor carries both sessions (recurrence 2)",
       adj["replaces"] == 1 and int(fmB.get("recurrence") or 0) >= 2
       and set(fmB.get("sources") or []) >= {"sess-one", "sess-two"}
       and (m.VAULT / "Mistakes" / "Superseded" / f"{sA}.md").exists())

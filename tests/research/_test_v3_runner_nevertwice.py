@@ -17,7 +17,7 @@ child: the binding it proves is a property of a fresh process).
 * Q25: the write stage's process exits; a new read-stage process opens the same store, reads with xrerank=False
   (xrerank_calls 0) and renders format_note; a write in the read stage and a read in the write stage are refused;
 * footprint: typed notes only (the Session note is not retrievable); counters carry recall_degraded;
-* S7 through the hook's reader on the renderer's JSONL; the ablation's variant reaches the upstream (no
+* S7 through the hook's reader on the renderer's JSONL, retaining each action and tool observation; the ablation's variant reaches the upstream (no
   project_relevant field) and its record is in the start record; the ranker writes "item <index>" lessons without an
   LLM and reads back index and raw text;
 * F-N3: the S7 wrapper's engine call sequence equals capture_session's (AST); every recall passes xrerank=False and
@@ -686,8 +686,20 @@ try:
     prompt = ""
     if len(FAKE.chats()) > n_chat:
         prompt = FAKE.chats()[-1]["body"]["messages"][0]["content"]
-    check("S7: the action reached the extractor and the observation did not (the reader drops tool_result)",
-          "retry --bounded upload" in prompt and "OBS-SECRET-LINE" not in prompt, prompt[-200:])
+    _, session_header, session = prompt.partition("\nSESSION:\n")
+    session, session_end, _ = session.partition("\n\nReturn ONLY")
+    lines = session.split("\n")
+    action_line = 'TOOL[Bash]: {"command": "retry --bounded upload"}'
+    observations = [line for line in lines if line.startswith("tool: ")]
+    try:
+        tool_results = [json.loads(line.removeprefix("tool: ")) for line in observations]
+    except json.JSONDecodeError:
+        tool_results = []
+    check("S7: the action and its exact tool-result observation reached the extractor in order",
+          bool(session_header and session_end) and lines.count(action_line) == 1
+          and tool_results == [{"tool_use_id": "toolu_e1_0000", "is_error": None,
+                                "content": "OBS-SECRET-LINE", "truncated": False}]
+          and lines.index(observations[0]) == lines.index(action_line) + 1, prompt[-200:])
     c.close()
     UA = TMP / "runs" / "s1" / "r1" / "nevertwice-ablation" / "u1"
     UA.mkdir(parents=True)

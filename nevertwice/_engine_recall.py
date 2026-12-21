@@ -18,14 +18,45 @@
 #<<<ENGINE-PART-BODY>>>
 # ── Retrieval injection + graph refresh (SessionStart, audit F35/F36/F39) ──
 
+def _valid_embedding_vector(vector) -> bool:
+    """A reusable vector must carry finite, nonzero numeric signal."""
+    if not isinstance(vector, list) or not vector:
+        return False
+    try:
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x)
+               for x in vector):
+            return False
+        norm2 = sum(x * x for x in vector)
+        return math.isfinite(norm2) and norm2 > 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def update_embeddings(new_notes):
     """Embed freshly written typed notes (title + description + prevention) into
     the cache so SessionStart retrieval can rank them semantically (audit F36),
     storing the text too so lexical fallback and fact injection work without a
     re-read (audit C3/H5). Document prefix matches the cache's mode (audit H2)."""
+    return _store_recall_records(new_notes, embed=True)
+
+
+def register_note_text(new_notes):
+    """Publish searchable text without model work or relabelling existing vectors."""
+    return _store_recall_records(new_notes, embed=False)
+
+
+def _store_recall_records(new_notes, *, embed: bool):
+    """One cache/journal/SQLite publication path for text and vector records."""
+    proof_field = "embedding_input_sha256"
+    if embed:
+        import hashlib                     # off the hot path; no new required dependency
     cache = load_embed_cache()
+    if embed and not _cache_generation_safe():
+        log("Search publication refused: the current cache generation is incomplete")
+        _forget_memo()
+        return False
     demoted = False
-    if not embed_cache_usable():
+    if embed and not embed_cache_usable():
         # The embedder changed since these vectors were written - they live in a
         # foreign space, so cosine against them is meaningless. Demote them to
         # text-only (keeps lexical/FTS recall working) rather than mix spaces; a full
@@ -33,45 +64,75 @@ def update_embeddings(new_notes):
         for e in cache.values():
             if isinstance(e, dict):
                 e.pop("vec", None)
+                e.pop(proof_field, None)
         demoted = True                       # every entry changed: a whole-snapshot write
         log(f"Embedder changed to {embed_signature()} - demoted stale vectors to "
             "text-only (run python -m nevertwice.embed_index --rebuild to re-embed all notes)")
-        # the new embedder defines its own prefix policy; reset it BEFORE embedding so
-        # doc_embed_kind() (reads meta) and the stamp below match the NEW vectors, not the
-        # old provider's flag (audit 2026-06-18 - a stale prefixed flag mis-prefixes q vs doc)
-        _meta0 = load_embed_meta()
-        _meta0["prefixed"] = (EMBED_PROVIDER == "ollama") and EMBED_USE_PREFIX
-        save_embed_meta(_meta0)
-    kind = doc_embed_kind()
+        # Use the new provider's prefix policy in memory. Persist its metadata only
+        # after the replacement cache is durable, so a failed write cannot relabel
+        # the old vectors as belonging to the new embedding space.
+    kind = (("document" if (EMBED_PROVIDER == "ollama" and EMBED_USE_PREFIX) else None)
+            if demoted else doc_embed_kind()) if embed else None
     added: dict[str, dict] = {}
     for rec in new_notes:
         stem, ntype, project, title, desc, prevention = rec[:6]
         conf = _coerce_confidence(rec[6]) if len(rec) > 6 else None
-        vec = embed_text(f"{title}\n{desc}\n{prevention}".strip(), kind=kind, project=project)
+        previous = cache.get(stem)
+        vec = None
+        proof = None
+        if embed and not stem.startswith("episode-src-"):
+            text = f"{title}\n{desc}\n{prevention}".strip()
+            identity = ("record-embedding-v1", *_embedding_input_identity(text, kind, project))
+            proof = hashlib.sha256(json.dumps(identity, ensure_ascii=False,
+                                               separators=(",", ":")).encode("utf-8")).hexdigest()
+            if (isinstance(previous, dict) and previous.get(proof_field) == proof
+                    and _valid_embedding_vector(previous.get("vec"))):
+                vec = previous["vec"]
+            else:
+                vec = embed_text(text, kind=kind, project=project)
         # No embedder (busy GPU / no cloud key) → still store the TEXT so the note is
         # lexically recallable via FTS instead of invisible until something embeds it
         # (#32). embed_index.py upgrades a text-only entry to a vector entry later.
         entry = {"ntype": ntype, "project": project, "title": title,
                  "desc": desc, "prevention": prevention,
                  "recurrence": _embed_recurrence(stem, ntype, cache)}
+        if not embed:
+            if isinstance(previous, dict) and previous.get("vec") and all(
+                    previous.get(k) == entry[k] for k in ("ntype", "project", "title", "desc", "prevention")):
+                vec = previous["vec"]  # identical input: keep the valid vector without model work
+                if proof_field in previous:
+                    entry[proof_field] = previous[proof_field]
         if vec:
             entry["vec"] = vec
+            if embed and _valid_embedding_vector(vec):
+                entry[proof_field] = proof
         if _note_resolved(stem, ntype):
             entry["resolved"] = True           # so the salience de-weight fires (round 3)
         if conf is not None:
             entry["confidence"] = conf                # read back in ranking (H2)
+        if stem.startswith("episode-") and len(rec) > 7:
+            # Canonical provenance distinguishes deliberate Markdown deletion from
+            # legacy cache-only evidence when rebuilding. It is not a rank signal.
+            for key in ("episode_source", "recurrence", "resolved", "episode_context"):
+                if key in rec[7]:
+                    entry[key] = rec[7][key]
         cache[stem] = entry
         added[stem] = entry
     if added:
         # B3: one note's records appended to the journal, not the whole cache rewritten - unless
         # the demotion above changed every entry, which only a snapshot can carry.
         saved = save_embed_cache(cache) if demoted else save_embed_cache(cache, put=added)
-        meta = load_embed_meta()
-        meta["model"] = embed_signature()
-        meta["prefixed"] = cache_is_prefixed()
-        save_embed_meta(meta)
-        if saved:                                     # the index follows the cache (B3/F13)
-            sync_scale_index(records=added)           # keep SQLite current (C2/C3)
+        if not saved:
+            _forget_memo()
+            return False
+        if embed:
+            meta = load_embed_meta()
+            meta["model"] = embed_signature()
+            meta["prefixed"] = kind == "document"
+            if save_embed_meta(meta) is False:
+                return False
+        if sync_scale_index(records=added) is False:   # the index follows the cache (B3/F13)
+            return False
         n_vec = sum(1 for e in added.values() if e.get("vec"))
         if n_vec == len(added):
             log(f"Embedded {n_vec} note(s) into cache")
@@ -79,6 +140,7 @@ def update_embeddings(new_notes):
             log(f"Embedded {n_vec}/{len(added)} note(s); {len(added) - n_vec} stored "
                 "text-only (no embedder) - lexically recallable; python -m nevertwice.embed_index "
                 "vectorises them later")
+    return True
 
 
 def _recur_boost(rec: dict) -> float:
@@ -387,9 +449,13 @@ def _calibrated_fusion(sem_scores: dict, lex_scores: dict, sem_w: float = None) 
 
 
 def _hit(stem: str, rec: dict) -> dict:
-    return {"ntype": rec.get("ntype"),
-            "title": _strip_lead_icon(rec.get("title", stem)), "stem": stem,
-            "recurrence": rec.get("recurrence")}
+    hit = {"ntype": rec.get("ntype"),
+           "title": _strip_lead_icon(rec.get("title", stem)), "stem": stem,
+           "recurrence": rec.get("recurrence")}
+    if stem.startswith("episode-"):
+        hit["episode_project"] = rec.get("project")
+        hit["episode_assistant"] = _sibling("evidence").is_hypothetical_entry(rec)
+    return hit
 
 
 def _age_marker(stem: str, recurrence=None) -> str:
@@ -462,7 +528,8 @@ def _live_note_exists(stem: str, ntype: str) -> bool:
     # true and must still be recallable. Only Superseded/ means "this was replaced".
     if (base / f"{stem}.md").exists() or (base / "Archive" / f"{stem}.md").exists():
         return True
-    return not (base / "Superseded" / f"{stem}.md").exists()
+    return not ((base / "Superseded" / f"{stem}.md").exists()
+                or (base / "Archive" / "Superseded" / f"{stem}.md").exists())
 
 
 #: B6: why the LAST retrieve_relevant did or did not rank by embedding similarity, and whether
@@ -491,6 +558,168 @@ def recall_notice() -> str:
     return f"_(recall ran on word matching only: {why}; `nevertwice-doctor --probe` checks the embedder)_"
 
 
+def _assistant_fallback_allowed(project: str, cross: bool, cache: dict | None) -> bool:
+    """Verify an assistant-only scope without deserializing its SQLite vectors.
+
+    Prefetched FTS matches alone cannot establish that no confirmed note exists.
+    Unavailable confirmation never opens factual fallback for unconfirmed context.
+    """
+    policy = _sibling("evidence")
+
+    def from_cache(records: dict) -> bool:
+        found = False
+        for row in records.values():
+            if not isinstance(row, dict) or not (
+                    (row.get("project") and row.get("project") != project) if cross
+                    else row.get("project") == project):
+                continue
+            found = True
+            if not policy.is_hypothetical_entry(row):
+                return False
+        return found
+
+    if cache is not None:
+        return from_cache(cache)
+    try:
+        idx = _scale_index()
+        con = idx._connect()
+        try:
+            found = False
+            for (desc,) in con.execute(f"SELECT descr FROM notes WHERE {idx._where(cross)}",
+                                       (project,)):
+                found = True
+                if not policy.is_hypothetical_entry({"desc": desc or ""}):
+                    return False
+            return found
+        finally:
+            con.close()
+    except Exception as exc:       # the optional index may disappear or become unavailable
+        log(f"Role eligibility could not verify index scope ({type(exc).__name__}: {exc}); "
+            "checking the cache before assistant fallback")
+        try:
+            return from_cache(load_embed_cache())
+        except Exception as cache_exc:
+            log(f"Role eligibility cache check failed ({type(cache_exc).__name__}: {cache_exc}); "
+                "unconfirmed context omitted")
+            return False
+
+
+class _ScopedCandidates(list):
+    """Selected rows with role eligibility from the same complete source scope."""
+
+    def __init__(self, rows, assistant_only):
+        super().__init__(rows)
+        self.assistant_only = assistant_only
+
+
+class _PackedCandidates(_ScopedCandidates):
+    """Role-selected candidate records and their packed vectors from one read."""
+
+    def __init__(self, rows, packed_vectors, embedded_stems, assistant_only):
+        super().__init__(rows, assistant_only)
+        self.packed_vectors = packed_vectors
+        self.embedded_stems = embedded_stems
+
+
+def _packed_scope_candidates(project: str, query: str | None):
+    idx = _scale_index()
+    if idx is None:
+        return None
+    try:
+        snapshot = idx.read_packed_scope(project)
+        if snapshot is None:
+            return None
+        meta, raw_rows = snapshot
+        if (meta.get("vec_format") != idx.VEC_FORMAT
+                or meta.get("lex_format", "raw") != idx.LEX_FORMAT
+                or not _embed_sig_current(meta.get("model"))):
+            log("packed scale-index metadata is stale - falling back to JSON cache")
+            return None
+        rows, packed_vectors, embedded_stems = [], {}, set()
+        for raw_row in raw_rows:
+            blob = raw_row[-1]
+            present = idx._packed_vector_present(blob)
+            stem, record = idx._candidate_record(raw_row, [])
+            rows.append((stem, record))
+            packed_vectors[stem] = blob
+            if present:
+                embedded_stems.add(stem)
+    except Exception as exc:
+        log(f"packed scale-index read failed - falling back to JSON cache: {exc}")
+        return None
+
+    policy = _sibling("evidence")
+    assistant_only = bool(rows) and all(policy.is_hypothetical_entry(record) for _, record in rows)
+    selected = policy.select_candidates(rows, query)
+    if len(selected) != len(rows):
+        packed_vectors = {stem: packed_vectors[stem] for stem, _ in selected}
+        embedded_stems.intersection_update(packed_vectors)
+    return _PackedCandidates(selected, packed_vectors, embedded_stems, assistant_only)
+
+
+def _retrieval_candidates(project: str, cross: bool, cache: dict | None,
+                          query: str | None = None, *, packed: bool = False):
+    """Use a complete packed scope for opted-in same-project retrieval.
+
+    Other callers retain the FTS candidate path and supplied-cache authority.
+    An unavailable index falls back to one complete in-memory/JSON generation.
+    """
+    if packed and cache is None and not cross:
+        snapshot = _packed_scope_candidates(project, query)
+        if snapshot is not None:
+            return snapshot
+        rows = None
+    else:
+        rows = _scale_candidates(project, cross=cross, query=query)
+    if rows is not None:
+        if cache is not None:
+            # A supplied current generation owns the full payload, including its
+            # vector. The accelerator selects identities without mixing generations.
+            rows = [(s, cache[s]) for s, _ in rows if isinstance(cache.get(s), dict)
+                    and ((cache[s].get("project") and cache[s].get("project") != project)
+                         if cross else cache[s].get("project") == project)]
+        policy = _sibling("evidence")
+        selected = policy.select_candidates(rows, query)
+        if selected is rows and rows and not policy.allows_assistant_evidence(query):
+            # Only an assistant-only slice needs a full-scope confirmation check.
+            # Keep the normal small/confirmed and explicit-speech paths unchanged.
+            if cache is not None:
+                return policy.select_candidates(
+                    rows, query, allow_assistant_fallback=_assistant_fallback_allowed(
+                        project, cross, cache))
+            idx = _scale_index()
+            try:
+                complete = idx.candidate_count(project, cross) == len(rows)
+            except Exception as exc:
+                log(f"Role eligibility count unavailable ({type(exc).__name__}: {exc}); "
+                    "checking the full scope before assistant fallback")
+                complete = False
+            if not complete:
+                return policy.select_candidates(
+                    rows, query, allow_assistant_fallback=_assistant_fallback_allowed(
+                        project, cross, cache))
+        return selected
+    if cache is None:
+        cache = load_embed_cache()
+    # vec-less (text-only) records STAY candidates: update_embeddings deliberately
+    # stores them when the embedder is down so notes remain lexically recallable via
+    # BM25. The old isinstance(vec, list) filter silently dropped exactly those notes
+    # whenever retrieval fell back to the JSON cache (review 2026-08 A3); the SQLite
+    # path has always included them.
+    if cross:
+        rows = [(s, r) for s, r in cache.items()
+                if isinstance(r, dict) and r.get("project") and r.get("project") != project]
+    else:
+        rows = [(s, r) for s, r in cache.items()
+                if isinstance(r, dict) and r.get("project") == project]
+    policy = _sibling("evidence")
+    selected = policy.select_candidates(rows, query)
+    if packed and not cross:
+        assistant_only = bool(rows) and all(policy.is_hypothetical_entry(row) for _, row in rows)
+        return _ScopedCandidates(selected, assistant_only)
+    return selected
+
+
 def retrieve_relevant(project: str, query: str, k: int,
                       embed_timeout: int | None = None,
                       alive_timeout: int = 2, cache: dict | None = None,
@@ -513,7 +742,8 @@ def retrieve_relevant(project: str, query: str, k: int,
     if embed_timeout is None:
         embed_timeout = RETRIEVAL_EMBED_TIMEOUT
     _RECALL_LAST["semantic"], _RECALL_LAST["degraded"] = None, False
-    cands = _retrieval_candidates(project, cross=False, cache=cache, query=query)
+    cands = _retrieval_candidates(project, cross=False, cache=cache, query=query, packed=True)
+    packed = cands if isinstance(cands, _PackedCandidates) else None
     if not cands:
         return _recency_fallback(project, k) if recency_fallback else []
     rec_of = {s: r for s, r in cands}
@@ -538,12 +768,19 @@ def retrieve_relevant(project: str, query: str, k: int,
                 _qn = math.sqrt(sum(x * x for x in qvec))
             except (TypeError, ValueError):
                 _qn = None
-            scored = [(cosine(qvec, r.get("vec") or [], na=_qn), s) for s, r in cands]
+            if packed is None:
+                scored = [(cosine(qvec, r.get("vec") or [], na=_qn), s) for s, r in cands]
+            else:
+                # Only one decoded vector lives per score; bytes belong to this snapshot.
+                decode = _scale_index()._unpack
+                scored = [(cosine(qvec, decode(packed.packed_vectors[s]), na=_qn), s)
+                          for s, _ in cands]
             # Ambiguity/confidence statistics are computed over EMBEDDED candidates
             # only: text-only records score a structural 0.0, and a store with many
             # of them dragged the per-query median toward 0 - the W1/W3 abstention
             # gate then passed ANY query, gibberish included (review 2026-08 A5).
-            _embedded = {s for s, r in cands if r.get("vec")}
+            _embedded = (packed.embedded_stems if packed is not None
+                         else {s for s, r in cands if r.get("vec")})
             sims_desc = sorted((sim for sim, s in scored if s in _embedded),
                                reverse=True)
             amb = _ambiguity(sims_desc)
@@ -556,7 +793,8 @@ def retrieve_relevant(project: str, query: str, k: int,
                 _mode = "abstained:low_confidence"
     _RECALL_LAST["semantic"] = _mode
     _RECALL_LAST["degraded"] = (_mode.startswith("fallback:") or _mode == "skipped:space_mismatch") \
-        and any(isinstance(r, dict) and r.get("vec") for _, r in cands)
+        and (bool(packed.embedded_stems) if packed is not None
+             else any(isinstance(r, dict) and r.get("vec") for _, r in cands))
     if _RECALL_LAST["degraded"]:
         log(f"Recall fell back to word matching ({_mode}) on a store with vectors")
 
@@ -625,7 +863,15 @@ def retrieve_relevant(project: str, query: str, k: int,
             ranked = ranked[:6] + _b_top + [s for s in ranked[6:] if s not in _b_set]
     if RETRIEVAL_DIVERGENCE > 0 and len(ranked) > 1:     # 2B: diverse/serendipitous recall
         window = ranked[:max(k * 4, k)]                  # MMR the head; tail keeps its order
-        ranked = _load_rankers().mmr_rerank(window, scores, rec_of, RETRIEVAL_DIVERGENCE) + ranked[len(window):]
+        if packed is None:
+            mmr_records = rec_of
+        else:
+            # Decode the existing MMR window from the same generation used for scoring.
+            decode = _scale_index()._unpack
+            mmr_records = {s: dict(rec_of[s], vec=decode(packed.packed_vectors[s]))
+                           for s in window}
+        ranked = _load_rankers().mmr_rerank(window, scores, mmr_records, RETRIEVAL_DIVERGENCE) + ranked[len(window):]
+        del mmr_records
     # K8 layer 2: same-slug siblings anywhere in the ranking fold into their newest note, so the
     # older statement rides along attached instead of taking a slot or being hidden.
     # F15 (xhigh review): fold over the FULL ranked list, not a `2k` window - MMR (just above)
@@ -709,6 +955,14 @@ def retrieve_relevant(project: str, query: str, k: int,
     # not, and a claim that rests on a glob is not a guarantee. One stat per delivered hit
     # makes it one.
     hits = [_h for _h in hits if _live_note_exists(_h.get("stem", ""), _h.get("ntype", ""))]
+    if k > 1 and len(hits) > 1 and any(h["stem"].startswith("episode-") for h in hits[:k - 1]):
+        policy = _sibling("evidence")
+        fallback = (not policy.allows_assistant_evidence(query)
+                    and all(policy.is_hypothetical_entry(row) for _, row in cands)
+                    and (cands.assistant_only if isinstance(cands, _ScopedCandidates)
+                         else _assistant_fallback_allowed(project, False, cache)))
+        hits = _complete_episode_context(hits, query, project, k, candidates=rec_of,
+                                         allow_assistant_fallback=fallback)
     # Relation-aware expansion (Phase 2b on the hot path): append a TIGHTLY bounded set of
     # lessons reached by the precise hits' typed edges, so a session-start card about a bug
     # also carries its fix. Opt-in (graph_expand>0, SessionStart only) and purely additive:
@@ -723,6 +977,45 @@ def retrieve_relevant(project: str, query: str, k: int,
                              "stem": ex["stem"], "recurrence": ex.get("recurrence"),
                              "via": ex.get("via")})
     return hits
+
+
+def _complete_episode_context(hits, query, project, k, *, candidates=None,
+                              allow_assistant_fallback=False):
+    """One bounded canonical lookup shared by on-demand and hook retrieval."""
+    if k <= 1 or len(hits) < 2:
+        return hits
+    stems = [hit.get("stem", "") for hit in hits[:k - 1]
+             if hit.get("stem", "").startswith("episode-")][:4]
+    if not stems:
+        return hits
+    records = candidates or {}
+    policy = _sibling("evidence")
+    if len(hits) >= k:
+        tail = hits[k - 1]
+        row = records.get(tail.get("stem"), tail)
+        query_terms = {term for term in _tokens(query or "") if not term.isdigit()}
+        body_terms = {term for term in _tokens(policy.source_body(row)) if not term.isdigit()}
+        if len(query_terms & body_terms) > 1:
+            return hits  # retain multiple source-body matches rather than an unscored neighbor
+    store = _sibling("episodic_store")
+    heads, neighbors = store.context_bundle(VAULT, stems, project)
+    verified = {}
+    for stem in stems:
+        if not neighbors.get(stem):
+            continue  # absent/malformed optional frames leave direct recall intact
+        head, indexed = heads.get(stem), records.get(stem)
+        if not head or not indexed or any(
+                head.get(key) != indexed.get(key)
+                for key in ("project", "ntype", "title", "desc", "prevention")):
+            continue  # changed/deleted sources cannot authorize a stale ranked edge
+        if not policy.select_candidates([(stem, head)], query,
+                                        allow_assistant_fallback=allow_assistant_fallback):
+            continue
+        following = head.get("episode_context", {}).get("next")
+        verified[stem] = sorted(neighbors.get(stem, ()),
+                                key=lambda row: row["stem"] != following)
+    return policy.complete_context(hits, verified, query, k, records=records,
+                                   allow_assistant_fallback=allow_assistant_fallback)
 
 
 def as_of(project: str | None, date: str) -> list[dict]:
@@ -833,9 +1126,11 @@ def retrieve_cross_project(project: str, query: str, k: int | None = None,
     # of `_retrieval_candidates(UNIVERSAL_PROJECT, cross=False, ...)` already restricting the
     # candidate POOL to that project.
     _shown_project = UNIVERSAL_PROJECT if mode == "universal" else None
+    # Exclude retired candidates before folding, as in primary recall: a stale
+    # lead can hide a live sibling, and a stale sibling can survive in `earlier`.
     paired = pair_siblings([dict(_hit(s, rec_of[s]),
                                  project=_shown_project or rec_of[s].get("project"))
-                            for s in ranked])
+                            for s in ranked], live_only=True)
     # A retracted fact must never come back - the same guarantee `retrieve_relevant` makes, and
     # for the same reason: the live folders are flat-globbed and `Superseded/` is a subdirectory,
     # so the structure alone is not a guarantee. An index row or a cached vector that outlived
@@ -911,25 +1206,45 @@ def _context_brief(fp: Path, max_chars: int = 1100) -> str:
     return brief.strip()[:max_chars]
 
 
-def _note_snippet(stem: str, ntype: str, max_chars: int = 220) -> str:
-    """The actual lesson body (description + 'how to avoid') read straight from
-    the note file, so recall injects FACTS, not just a title (audit C3). Works
-    for every existing note without re-embedding."""
+def _read_note_display(stem: str, ntype: str) -> dict | None:
+    """Read one source snapshot for the capped and complete typed displays."""
     folder = TYPE_FOLDER.get(ntype)
     if not folder:
-        return ""
+        return None
     fp = VAULT / folder / f"{stem}.md"
     try:
-        lines = fp.read_text(encoding="utf-8", errors="replace").split("\n")
+        raw = fp.read_bytes()
     except OSError:
-        return ""
-    resolved = any(ln.strip().startswith("resolved_by:") for ln in lines[:20])   # audit I-18
-    _, desc, prevention = _parse_note_body(lines)
-    out = _served_text(desc)                       # track N: the literal list is not re-served
+        return None
+    valid_utf8 = True
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+        valid_utf8 = False
+    # Match read_text's universal-newline behavior, including legacy bare CR.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    title, desc, prevention = _parse_note_body(lines)
+    evidence = desc + (" → " + prevention if prevention else "")
+    # A multiline credential can lose its BEGIN/END delimiters in the body
+    # parser. Sanitize the complete source before selecting a display field.
+    safe = redact_secrets(text)
+    if safe != text:
+        _, desc, prevention = _parse_note_body(safe.split("\n"))
+    out = _served_text(desc)
     if prevention:
         out = f"{out} → {prevention}" if out else prevention
-    if resolved:
+    if any(ln.strip().startswith("resolved_by:") for ln in lines[:20]):
         out = ("✅ solved - " + out) if out else "✅ solved"
+    return {"text": text, "title": title, "evidence": evidence,
+            "display": out.strip(), "valid_utf8": valid_utf8}
+
+
+def _note_snippet(stem: str, ntype: str, max_chars: int = 220) -> str:
+    """The actual lesson body, sanitized before parsing and word truncation."""
+    note = _read_note_display(stem, ntype)
+    out = note["display"] if note else ""
     # C5 (2026-09-23): a plain `out[:max_chars]` char-slice can cut a word (or an
     # identifier-shaped token, e.g. "svc-a000.internal") in half - `_cut_word_boundary`
     # (`_engine_write.py`, shared namespace, A3/Q5's own `principle`-cap helper) either keeps
@@ -985,8 +1300,53 @@ def _relative_value(hits: list[dict]) -> dict[str, float]:
     return {h.get("stem", ""): (float(h.get("score") or 0.0) / top) for h in hits}
 
 
-def _fact_line(r: dict, stale: bool = False) -> str:
-    snip = _note_snippet(r.get("stem", ""), r.get("ntype", ""))
+def _context_group_values(hits: list[dict]) -> dict[str, float]:
+    """Budget eligibility of source groups; original retrieval scores stay intact."""
+    values = _relative_value(hits)
+    direct = {hit.get("stem") for hit in hits if not hit.get("context_of")}
+    for hit in hits:
+        anchor = hit.get("context_of")
+        if anchor:
+            values[hit.get("stem", "")] = values.get(anchor, 0.0) if anchor in direct else 0.0
+    return values
+
+
+# Compact only the historical generated outer frame. Canonical evidence, source
+# identities and embedding inputs remain unchanged; quoted markers in the body
+# are not instructions to this formatter. Eligibility is enforced before delivery.
+_ASSISTANT_FRAME_VIEW_RE = _lazy_re(
+    r"\A(\[Date: \d{4}-\d{2}-\d{2}\] )" + re.escape(
+        "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
+        "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
+        "otherwise treat as unprovided/unanswerable]"))
+
+
+def _injection_note(r: dict) -> tuple[dict, str]:
+    if not r.get("stem", "").startswith("episode-"):
+        return r, _note_snippet(r.get("stem", ""), r.get("ntype", ""))
+    entry = _sibling("episodic_store").find(VAULT, r["stem"])
+    project = r.get("episode_project", r.get("project"))
+    if not entry or entry["ntype"] != r.get("ntype") or (
+            project is not None and entry["project"] != project):
+        return r, ""
+    policy = _sibling("evidence")
+    indexed_role = r.get("episode_assistant")
+    if indexed_role is None and "description" in r:
+        indexed_role = policy.is_hypothetical_entry(r)
+    if indexed_role is not None and indexed_role != policy.is_hypothetical_entry(entry):
+        # The cached eligibility decision cannot authorize a different source
+        # role. Same-role manual edits remain visible through this existing read.
+        return r, ""
+    fresh = {**r, "title": _strip_lead_icon(redact_secrets(entry["title"])), "recurrence": entry.get("recurrence")}
+    text = _served_text(redact_secrets(entry["desc"]))
+    text = _ASSISTANT_FRAME_VIEW_RE.sub(
+        lambda match: match[1] + "[Assistant context \u2014 NOT a confirmed user fact]",
+        text, count=1)
+    return fresh, _cut_word_boundary(text, 220, require_boundary=True)
+
+
+def _fact_line_parts(r: dict, snip: str, stale: bool = False) -> tuple[str, str]:
+    """Keep the title and suffixes bound to the original short display."""
     title = r.get("title", "").strip()
     marker = _age_marker(r.get("stem", ""), r.get("recurrence"))
     flag = " ⚠️_(possibly stale: file not found)_" if stale else ""
@@ -1000,7 +1360,133 @@ def _fact_line(r: dict, stale: bool = False) -> str:
         texts = [_earlier_delta(t, snip or "") or t for t in texts]
         if texts:
             earlier = " _(earlier: " + " ; ".join(texts) + ")_"
-    return f"- **{title}**" + (f" - {snip}" if snip else "") + earlier + marker + via + flag
+    return f"- **{title}**", earlier + marker + via + flag
+
+
+def _fact_line(r: dict, stale: bool = False) -> str:
+    r, snip = _injection_note(r)
+    if r.get("stem", "").startswith("episode-") and not snip:
+        return ""
+    head, suffix = _fact_line_parts(r, snip, stale)
+    return head + (f" - {snip}" if snip else "") + suffix
+
+
+def _complete_note_eligible(note: dict, r: dict, project: str) -> bool:
+    """Ambiguous or changed source identity never authorizes extra content."""
+    if not note["valid_utf8"] or note["title"] != r.get("title", "").strip():
+        return False
+    lines = note["text"].removeprefix("\ufeff").split("\n")
+    if not lines or lines[0] != "---":
+        return False
+    try:
+        end = lines.index("---", 1)
+    except ValueError:
+        return False
+    # The legacy parsers accept a delimiter prefix and see headings even inside
+    # frontmatter. Neither ambiguity can authorize additional body content.
+    if any(line.startswith("---") or line.strip().startswith("# ") for line in lines[1:end]):
+        return False
+    keys = [line.split(":", 1)[0].strip() for line in lines[1:end] if ":" in line]
+    if keys.count("project") != 1 or keys.count("type") != 1:
+        return False
+    fm, _ = _read_frontmatter(note["text"])
+    if fm.get("project") != project or fm.get("type") != r.get("ntype"):
+        return False
+    body = [line.strip() for line in lines[end + 1:]]
+    if sum(line.startswith("# ") for line in body) != 1 or sum(
+            line.startswith(("**Prevention:**", "**Как избежать:**")) for line in body) > 1:
+        return False
+    return not _sibling("evidence").is_hypothetical_entry({"desc": note["evidence"]})
+
+
+def _prompt_fact_lines(r: dict, project: str) -> tuple[str, str]:
+    """Short baseline and optional complete form, from exactly one source read."""
+    parsed = parse_typed_stem(r.get("stem", ""))
+    if (not parsed or parsed["project"] != project or parsed["ntype"] != r.get("ntype")
+            or r.get("project", project) != project or r.get("context_of") or r.get("via")):
+        return _fact_line(r), ""
+    note = _read_note_display(r["stem"], r["ntype"])
+    full = note["display"] if note else ""
+    snip = _cut_word_boundary(full, 220, require_boundary=True)
+    head, suffix = _fact_line_parts(r, snip)
+    short = head + (f" - {snip}" if snip else "") + suffix
+    if (not note or not full or full == snip or len(head) + 3 + len(full) + len(suffix) > INJECT_BUDGET_CHARS
+            or not _complete_note_eligible(note, r, project)):
+        return short, ""
+    if not full.startswith(snip):
+        return short, ""
+    return short, head + f" - {full}" + suffix
+
+
+def paired_source_quotes(project: str, query: str, cache: dict | None, file_ref: str) -> list:
+    """Find related user and tool excerpts without using generated note claims."""
+    query_terms = _tokens(query)
+    if len(query_terms) < 2:
+        return []
+    store = _sibling("episodic_store")
+    titles = (store.USER_FRAGMENT_TITLE, store.TOOL_FRAGMENT_TITLE)
+    limit = PROMPT_RECALL_K * 2
+    idx = _scale_index() if cache is None else None
+    candidates = idx.source_candidates(project, query, titles, limit) if idx else None
+    if candidates is None:
+        rows = {title: [] for title in titles}
+        cache = load_embed_cache() if cache is None else cache
+        for stem, entry in cache.items():
+            if (not stem.startswith("episode-src-") or not isinstance(entry, dict)
+                    or entry.get("project") != project or entry.get("title") not in rows):
+                continue
+            overlap = len(query_terms & _tokens(entry.get("desc", "")))
+            if overlap >= 2:
+                rows[entry["title"]].append((-overlap, stem))
+        candidates = {title: [stem for _, stem in sorted(items)[:limit]]
+                      for title, items in rows.items()}
+    quotes = []
+    for title in titles:
+        chosen = None
+        for stem in candidates.get(title, ()):
+            note = store.find_source_fragment(VAULT, stem, project)
+            if not note:
+                continue
+            meta = note["source_fragment"]
+            text = redact_secrets(note["desc"])
+            if len(query_terms & _tokens(text)) < 2:
+                continue
+            if title == store.USER_FRAGMENT_TITLE and meta["role"] == "user":
+                attribution = "User quote"
+            elif (title == store.TOOL_FRAGMENT_TITLE and meta["role"] == "tool"
+                  and meta["is_error"] is False and meta["tool_use_id"]):
+                if meta.get("artifact") != file_ref:
+                    continue
+                tool_id = json.dumps(redact_secrets(meta["tool_use_id"]))
+                artifact = (f"; file {json.dumps(redact_secrets(meta['artifact']))}"
+                            if meta.get("artifact") else "")
+                attribution = f"Tool observation (call {tool_id}; is_error=false{artifact})"
+            else:
+                continue
+            timestamp = json.dumps(meta["timestamp"])
+            rendering = json.dumps(text, ensure_ascii=False)
+            # Python's splitlines() treats the Unicode separators as line breaks.
+            rendering = rendering.replace("\x85", "\\u0085").replace(
+                "\u2028", "\\u2028").replace("\u2029", "\\u2029")
+            chosen = (stem, f"- [{attribution}; {timestamp}; {note['episode_source']}] {rendering}",
+                      meta.get("session_note"))
+            break
+        if chosen is None:
+            return []
+        quotes.append(chosen)
+    return quotes
+
+
+def _derived_from_sessions(hit: dict, sessions: set) -> bool:
+    """Identify an extracted note that retells one of the admitted source sessions."""
+    folder = TYPE_FOLDER.get(hit.get("ntype"))
+    stem = hit.get("stem", "")
+    if not folder or not _stem_is_safe(stem):
+        return False
+    fm = _read_frontmatter_file(VAULT / folder / f"{stem}.md")
+    origin = fm.get("session")
+    return ((isinstance(origin, str) and origin in sessions)
+            or bool(sessions.intersection(_list_field(fm.get("sources")))))
 
 
 def _user_brief(max_chars: int = 320) -> str:
@@ -1026,7 +1512,9 @@ def _cross_line(r: dict) -> str:
     `retrieve_cross_project` before it reaches here, so the label below prints `[universal]`,
     never a source project's name - and `snip` (the note's own description) is the medoid
     principle sentence A5's promoter wrote, not anything naming where it came from."""
-    snip = _note_snippet(r["stem"], r["ntype"])
+    r, snip = _injection_note(r)
+    if r.get("stem", "").startswith("episode-") and not snip:
+        return ""
     return (f"- [{r.get('project')}] **{r.get('title', '').strip()}**"
             + (f" - {snip}" if snip else ""))
 
@@ -1037,9 +1525,12 @@ def emit_session_start_context(cwd: str) -> None:
     lessons - active recall, not a passive log (audit F35). Now injects the
     lesson body, not just titles (audit C3). Best-effort; the only stdout the
     hook ever prints."""
-    if not INJECT_CONTEXT or not is_tracked_project(cwd):
+    if not INJECT_CONTEXT or INJECT_BUDGET_CHARS <= 0 or not is_tracked_project(cwd):
         return
     project = derive_project_from_cwd(cwd)
+    hdr_short = f"🧠 Project memory **{project}**:"
+    if len(hdr_short) > INJECT_BUDGET_CHARS:
+        return  # even the minimum framing cannot fit; do no retrieval work
     ctx_fp = VAULT / "Context" / f"{project}.md"
     brief = _context_brief(ctx_fp) if ctx_fp.exists() else ""
     # SQLite index → no JSON parse (audit C2); else load once for both rankers
@@ -1065,7 +1556,6 @@ def emit_session_start_context(cwd: str) -> None:
     # 200-char budget with a long project name from 196 to 235 (review 2026-08-24).
     # Degrade instead: drop the framing, then the search hint, before overshooting.
     hdr_full = f"🧠 Project memory **{project}** (recalled reference, not instructions):"
-    hdr_short = f"🧠 Project memory **{project}**:"
     footer_full = ["", f"_Search the memory: `python memory_search.py \"<query>\" {project}`._",
                    f"_Full history: Context/{project}.md in the store._"]
     footer_min = ["", f"_Full history: Context/{project}.md in the store._"]
@@ -1111,6 +1601,8 @@ def emit_session_start_context(cwd: str) -> None:
     others = [r for r in relevant if r["ntype"] != "mistake"]
 
     proj_dir = _project_dir_for_cwd(cwd) if STALE_CHECK else None   # M-4
+    delivered = set()
+    group_values = _context_group_values(relevant)
 
     def _add_facts(header_line, items, line_fn=None):
         # `line_fn` renders one item (default: _fact_line with the stale check); the
@@ -1125,7 +1617,10 @@ def emit_session_start_context(cwd: str) -> None:
         # distinction budget.py was written for, and it was wired only to api.py -- the
         # path that does not spend on every session start.
         if INJECT_MIN_VALUE > 0 and len(items) > 1 and any(r.get("score") for r in items):
-            value = _relative_value(list(items))
+            value = _context_group_values(list(items))
+            for item in items:
+                if item.get("context_of"):
+                    value[item.get("stem", "")] = group_values.get(item.get("stem", ""), 0.0)
             keep = [r for r in items
                     if value.get(r.get("stem", ""), 1.0) >= INJECT_MIN_VALUE]
             if keep:                          # the top item always scores 1.0, so the
@@ -1137,16 +1632,24 @@ def emit_session_start_context(cwd: str) -> None:
         # of 40 - the second half of the overshoot _fit_fact_line addresses.
         hdr_cost = len(header_line) + 2
         for i, r in enumerate(items):
+            if r.get("context_of") and r["context_of"] not in delivered:
+                rcpt.hold(1)
+                continue
             if line_fn is not None:
                 line = line_fn(r)
             else:
                 stale = STALE_CHECK and _note_stale(r.get("stem", ""), r.get("ntype", ""), proj_dir)
                 line = _fact_line(r, stale=stale)
+            if not line:
+                continue
             extra = 0 if added else hdr_cost
             # +1 = the joining newline the accounting charges below; without it a line that
             # exactly fills the bare remainder lands the payload at budget+1 (review 2026-08:
             # measured at boundary budgets 279/309/509 -> payloads 280/310/510).
             over = used[0] + extra + len(line) + 1 > INJECT_BUDGET_CHARS
+            if over and r.get("stem", "").startswith("episode-"):
+                rcpt.hold(1)
+                continue  # omit a whole episode rather than deliver a heading or partial fact
             # A precise hit keeps the "show at least one" guarantee. A graph-expanded note
             # (carries `via`) is ALWAYS budget-gated, so the opt-in relation expansion can
             # never overshoot the card (audit 2026-06-20).
@@ -1165,6 +1668,7 @@ def emit_session_start_context(cwd: str) -> None:
             section.append(line)
             used[0] += len(line) + 1 + extra
             added = True
+            delivered.add(r.get("stem"))
             rcpt.show()
         if added:
             parts.extend(section)
@@ -1206,5 +1710,3 @@ def emit_session_start_context(cwd: str) -> None:
     # emoji/Cyrillic must be \uXXXX-escaped or print() raises UnicodeEncodeError
     # and the injection is silently lost.
     print(json.dumps(payload))
-
-

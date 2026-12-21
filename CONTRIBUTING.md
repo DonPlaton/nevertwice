@@ -33,12 +33,34 @@ python install.py --print     # see what install would do (writes nothing)
 
 ## Tests
 
-The 50 standalone suites are hermetic: network, LLMs, embedders, the optional
+The 391 standalone suites are hermetic: network, LLMs, embedders, the optional
 cross-encoder and GPU execution are disabled or mocked by default. Run all of them with:
 
 ```bash
 python -m pytest -q
 ```
+
+For the complete research tier, install its declared dependencies with
+`python -m pip install -e ".[dev,research]"`. Without that extra, the documented
+pytest wrapper reports research suites that cannot import their dependencies as skips.
+
+On Windows, the shell-demo check uses `bash` when it is available. If `bash.exe`
+resolves to the WSL launcher without an installed distribution, select an existing
+Git Bash for this process before running the suite:
+
+```powershell
+$env:PATH = "C:/Program Files/Git/bin;" + $env:PATH
+python -m pytest -q
+```
+
+Use a normal system temporary directory outside the checkout. The launch-contract
+tests deliberately reject temporary stores inside a Git work tree.
+
+Keep the checkout itself outside OS temporary/excluded directories: the token-floor
+stand verifies real project tracking there. Git-history checks also require new
+modules to exist in the commit being verified. For an uncommitted review, use a
+disposable committed copy of the exact tracked working files; do not relax the
+history/path assertions to make the suite pass.
 
 Each underlying suite remains directly runnable, for example
 `python tests/_test_memory_v3.py`. CI runs the core suites on Linux, Windows and

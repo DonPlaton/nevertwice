@@ -166,7 +166,7 @@ After setting `NEVERTWICE_EMBED_QUANT`, rebuild the index once the same way.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `NEVERTWICE_PREFILTER_LIMIT` | `600` | Past this many candidates, FTS-prefilter then cosine-rerank the top; bounds per-prompt cost. |
+| `NEVERTWICE_PREFILTER_LIMIT` | `600` | FTS candidate limit for cross-project, universal and supplied-cache selection. Same-project hooks without a supplied cache scan the full project using packed vectors, preserving semantic-only evidence and the full confidence background. Their CPU cost grows with project size; this setting does not cap it. |
 | `NEVERTWICE_GRAPH_HOPS` | `0` | Multi-hop graph expansion over `[[wikilinks]]` (0 = off). |
 | `NEVERTWICE_RELATION_EXPAND` | `0` | Append up to N graph-connected lessons (reached by the top hits' typed relation edges) to the **SessionStart** card, so a bug also carries its fix. 0 = off (keeps injection precise + token-lean); never runs on the per-prompt path. See `docs/INTEGRATIONS.md` (entity graph). |
 

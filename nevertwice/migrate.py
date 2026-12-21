@@ -37,9 +37,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -139,7 +141,7 @@ def parse_claude_mem(path: Path) -> list[dict]:
     against the exact version its author had is a migration that works once.
     """
     out = []
-    uri = f"file:{Path(path).as_posix()}?mode=ro"
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True)
     except sqlite3.Error:
@@ -434,7 +436,22 @@ def apply(source: str, path, project: str) -> dict:
     if not records:
         return {**preview, "dry_run": False, "detail": "nothing to import"}
 
-    ledger = _ledger_load()
+    already_owned = m.holds_lock()
+    if not already_owned and not m.acquire_lock(timeout_s=60):
+        return {**preview, "ok": False, "dry_run": False, "detail": "vault lock busy; nothing imported"}
+    try:
+        return _apply_locked(source, path, project, preview, records)
+    finally:
+        if not already_owned:
+            m.release_lock()
+
+
+def _apply_locked(source, path, project, preview, records):
+    try:
+        ledger = _strict_revert_ledger()
+    except (OSError, ValueError) as exc:
+        return {**preview, "ok": False, "dry_run": False,
+                "detail": f"migration ledger unavailable; nothing imported: {exc}"}
     batch = _batch_id(source, records, existing=ledger)
     #: ALIGNED, not filtered. `remember_lessons` returns only the lessons it wrote, so one
     #: skipped record shortened the list and `zip` stamped every later note with an earlier
@@ -447,16 +464,33 @@ def apply(source: str, path, project: str) -> dict:
 
     stamped = []
     for stem, rec in zip(aligned, records):
-        if stem and _stamp(stem, rec, batch):
-            stamped.append(stem)
+        if not stem:
+            continue
+        try:
+            success = _stamp(stem, rec, batch)
+        except (OSError, ValueError) as exc:
+            return {**preview, "ok": False, "dry_run": False, "batch": batch,
+                    "partial_stems": stems,
+                    "detail": f"import incomplete; preserve written notes for inspection: {exc}"}
+        if not success:
+            return {**preview, "ok": False, "dry_run": False, "batch": batch,
+                    "partial_stems": stems,
+                    "detail": "import incomplete; provenance was not saved for a written note"}
+        stamped.append(stem)
 
     entry = {"id": batch, "source": source, "path": str(path), "project": project,
              "when": datetime.now().strftime("%Y-%m-%d %H:%M"),
              "stems": stamped, "found": len(records), "written": len(stems),
              "schema_version": SCHEMA_VERSION}
-    # Re-read rather than reusing `ledger`: the writes above take time, and a ledger that was
-    # appended to meanwhile must not be clobbered by a stale snapshot.
-    _ledger_save(_ledger_load() + [entry])
+    try:
+        current = _strict_revert_ledger()
+        if current != ledger:
+            raise ValueError("migration ledger changed during import")
+        _ledger_save(current + [entry])
+    except (OSError, ValueError) as exc:
+        return {**preview, "ok": False, "dry_run": False, "batch": batch,
+                "partial_stems": stems,
+                "detail": f"import incomplete; preserve written notes and ledger for inspection: {exc}"}
     return {**preview, "dry_run": False, "written": len(stems), "batch": batch,
             "stamped": len(stamped), "stems": stamped,
             "detail": f"imported {len(stems)} note(s) as batch {batch}; "
@@ -517,21 +551,56 @@ def provenance(stem: str) -> dict:
 
 
 def revert(batch_id: str, *, dry_run: bool = True) -> dict:
-    """Remove exactly the notes one batch created.
+    """Revert one batch, preserving backups and incomplete-operation evidence.
 
     Dry-run by default, and every note is re-checked against its own `import_batch` stamp
-    before removal. The ledger alone is not enough: it records what *was* written, while the
-    note records what it *is* now. A note that has since been superseded, edited into another
-    batch, or hand-written over must be left alone - deleting from someone's memory on the
-    strength of a stale index entry is the failure this check exists to prevent.
+    before removal. An applied revert holds the vault lock and records its planned backup paths
+    before moving notes. Incomplete operations remain pending for explicit inspection.
     """
-    entry = next((b for b in _ledger_load() if b["id"] == batch_id), None)
-    if entry is None:
+    if dry_run:
+        return _revert_locked(batch_id, dry_run=True)
+    already_owned = m.holds_lock()
+    if not already_owned and not m.acquire_lock(timeout_s=30):
+        return {"ok": False, "batch": batch_id, "detail": "vault lock busy; no notes were moved"}
+    try:
+        return _revert_locked(batch_id, dry_run=False)
+    finally:
+        if not already_owned:
+            m.release_lock()
+
+
+def _strict_revert_ledger() -> list[dict]:
+    path = _ledger_path()
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(data, list) or any(not isinstance(b, dict) or not isinstance(b.get("id"), str)
+                                         or not b["id"] for b in data)):
+        raise ValueError("migration ledger has an invalid structure")
+    return data
+
+
+def _revert_locked(batch_id: str, *, dry_run: bool) -> dict:
+    try:
+        ledger = _strict_revert_ledger()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "batch": batch_id, "detail": f"migration ledger unavailable: {exc}"}
+    matching = [b for b in ledger if b["id"] == batch_id]
+    if not matching:
         return {"ok": False, "detail": f"no such batch: {batch_id}",
-                "known": [b["id"] for b in _ledger_load()]}
+                "known": [b["id"] for b in ledger]}
+    if len(matching) != 1:
+        return {"ok": False, "batch": batch_id, "detail": "duplicate batch ids require inspection"}
+    entry = matching[0]
+    if "revert_pending" in entry:
+        return {"ok": False, "batch": batch_id,
+                "detail": "an incomplete revert is pending; preserve the files and inspect it before retrying"}
 
     removable, skipped = [], []
-    for stem in entry.get("stems", []):
+    stems = entry.get("stems", [])
+    if not isinstance(stems, list) or any(not isinstance(stem, str) for stem in stems):
+        return {"ok": False, "batch": batch_id, "detail": "batch stems require inspection"}
+    for stem in dict.fromkeys(stems):
         stamp = provenance(stem)
         if not stamp:
             skipped.append({"stem": stem, "why": "the note is gone already"})
@@ -548,51 +617,100 @@ def revert(batch_id: str, *, dry_run: bool = True) -> dict:
                 "detail": f"would remove {len(removable)} note(s), leaving "
                           f"{len(skipped)} that no longer match this batch"}
 
-    removed = []
-    for stem in removable:
-        parsed = m.parse_typed_stem(stem)
-        path = m.VAULT / m.TYPE_FOLDER[parsed["ntype"]] / f"{stem}.md"
-        try:
-            path.unlink()
-            removed.append(stem)
-        except OSError:
-            skipped.append({"stem": stem, "why": "the file could not be removed"})
-
-    #: A note is not reverted until it is out of RECALL. `rebuild_index()` rebuilds `Index.md`;
-    #: the embedding vector and the SQLite row are separate stores, and leaving them made a
-    #: reverted note keep being retrieved and injected with no file on disk to explain it.
-    #: `supersede_note` and the archive sweep both do this; this path was written without them.
-    if removed:
-        cache = m.load_embed_cache()
-        gone = [s for s in removed if s in cache]
-        if gone:
-            for s in gone:
-                cache.pop(s, None)
-            # B3: named deletions. A whole-cache save of what is left was REFUSED when the reverted
-            # notes were the last entries (the empty-overwrite guard), and the vector survived on
-            # disk while the in-process memo said it was gone - the test read the memo.
-            saved = m.save_embed_cache(cache, delete=gone)
-        else:
-            saved = True
-        if saved:                # the index follows the cache, never ahead of it (B3/F13)
-            try:
-                m.sync_scale_index(delete=removed)
-            except Exception:       # noqa: BLE001 - a graph-only or absent index must not fail it
-                pass
-
-    #: The batch leaves the ledger only when nothing of it is left on disk. Dropping it while a
-    #: note could not be unlinked (Obsidian or an AV scanner holding the file) made that note
-    #: permanently unrevertable: the record of which batch it belonged to was the only way back.
-    failed = [s for s in removable if s not in set(removed)]
-    rest = [b for b in _ledger_load() if b["id"] != batch_id]
-    _ledger_save((rest + [{**entry, "stems": failed}]) if failed else rest)
     try:
+        cache = m.load_embed_cache()
+        if not m._cache_generation_safe():
+            return {"ok": False, "batch": batch_id,
+                    "detail": "search cache is incomplete; no notes were moved"}
+    except (m.CacheReadUnavailable, OSError) as exc:
+        return {"ok": False, "batch": batch_id,
+                "detail": f"search cache unavailable; no notes were moved: {exc}"}
+
+    # A stale batch with no remaining owned notes still leaves the ledger, as before.
+    if not removable:
+        try:
+            current = _strict_revert_ledger()
+            if [b for b in current if b["id"] == batch_id] != [entry]:
+                raise ValueError("migration batch changed during revert")
+            _ledger_save([b for b in current if b["id"] != batch_id])
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "batch": batch_id, "detail": f"ledger update failed: {exc}"}
+        return {"ok": True, "batch": batch_id, "dry_run": False, "removed": [],
+                "skipped": skipped, "backups": [], "detail": "no owned notes remained"}
+
+    try:
+        root = m.VAULT / ".migration_revert_backups"
+        root.mkdir(exist_ok=True)
+        if (root.is_symlink() or (hasattr(root, "is_junction") and root.is_junction())
+                or not root.resolve().is_relative_to(m.VAULT.resolve())):
+            raise OSError("backup directory is not an owned directory inside the vault")
+        transaction = root / uuid.uuid4().hex
+        transaction.mkdir(exist_ok=False)
+        items = []
+        for stem in removable:
+            parsed = m.parse_typed_stem(stem)
+            if not parsed:
+                raise OSError("invalid note identity")
+            source = m.VAULT / m.TYPE_FOLDER[parsed["ntype"]] / f"{stem}.md"
+            if (source.is_symlink() or not source.is_file()
+                    or not source.resolve().is_relative_to(m.VAULT.resolve())):
+                raise OSError(f"source note is not a regular vault file: {stem}")
+            # Keep byte-identical Markdown outside ordinary *.md discovery so a
+            # retired note cannot silently remain a live link/search target.
+            backup = transaction / (source.name + ".saved")
+            if os.path.lexists(backup):
+                raise OSError(f"backup already exists: {stem}")
+            items.append({"stem": stem, "backup": backup.relative_to(m.VAULT).as_posix(),
+                          "sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+        manifest = transaction / "manifest.json"
+        manifest_rel = manifest.relative_to(m.VAULT).as_posix()
+        m.write_atomic(manifest, json.dumps({"version": 1, "batch": batch_id, "items": items},
+                                            ensure_ascii=False, indent=1))
+        with manifest.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        pending = {"version": 1, "manifest": manifest_rel, "items": items}
+        prior = _strict_revert_ledger()
+        if [b for b in prior if b["id"] == batch_id] != [entry]:
+            raise ValueError("migration batch changed during revert preparation")
+        _ledger_save([{**b, "revert_pending": pending} if b["id"] == batch_id else b for b in prior])
+        # Flush the pending record before moving a source note. Directory-entry
+        # persistence under sudden power loss depends on the platform/filesystem.
+        with _ledger_path().open("r+b") as stream:
+            os.fsync(stream.fileno())
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "batch": batch_id,
+                "detail": f"revert preparation failed; preserve files for inspection: {exc}"}
+
+    removed = []
+    try:
+        for item in items:
+            stem = item["stem"]
+            parsed = m.parse_typed_stem(stem)
+            source = m.VAULT / m.TYPE_FOLDER[parsed["ntype"]] / f"{stem}.md"
+            backup = m.VAULT / item["backup"]
+            os.replace(source, backup)
+            removed.append(stem)
+        gone = [s for s in removed if s in cache]
+        for stem in gone:
+            cache.pop(stem, None)
+        if gone and m.save_embed_cache(cache, delete=gone) is False:
+            raise m.CacheWriteUnavailable("search cache update failed")
+        if m.sync_scale_index(delete=removed) is False:
+            raise m.CacheWriteUnavailable("SQLite search index update failed")
         m.rebuild_index()
-    except Exception:           # noqa: BLE001 - a stale index must not fail the revert
-        pass
+        current = _strict_revert_ledger()
+        matches = [b for b in current if b["id"] == batch_id]
+        if len(matches) != 1 or matches[0].get("revert_pending") != pending:
+            raise ValueError("pending migration record changed during revert")
+        _ledger_save([b for b in current if b["id"] != batch_id])
+    except Exception as exc:                    # preserve pending evidence for every ordinary failure
+        m._forget_memo()
+        return {"ok": False, "batch": batch_id, "dry_run": False, "removed": removed,
+                "skipped": skipped, "backups": items, "manifest": manifest_rel,
+                "detail": f"revert incomplete; preserve backups and pending ledger for inspection: {type(exc).__name__}: {exc}"}
     return {"ok": True, "batch": batch_id, "dry_run": False, "removed": removed,
-            "skipped": skipped,
-            "detail": f"removed {len(removed)} note(s); batch {batch_id} is no longer on record"}
+            "skipped": skipped, "backups": items, "manifest": manifest_rel,
+            "detail": f"removed {len(removed)} live note(s); backups were preserved"}
 
 
 def main() -> int:

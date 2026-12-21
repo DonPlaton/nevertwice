@@ -10,6 +10,7 @@ fix, a mutation check that breaks that helper by hand and confirms the section a
 import _env_guard  # noqa: F401
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nevertwice"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -48,6 +49,11 @@ def fresh():
 def write(desc, session, date="2026-06-01", title="http client timeout", ntype="decision", **extra):
     item = {"title": title, "description": desc, **extra}
     return m.write_typed_note(m.TYPE_FOLDER[ntype], item, PROJ, date, ["t"], ntype, session_stem_=session)
+
+
+def authorized_write(desc, session, *, title, date="2026-06-01"):
+    with patch.object(m, "EXPLICIT_RETIRE", "judge"):
+        return write(desc, session, date=date, title=f"{title} revised", supersedes=title)
 
 
 def note(stem, ntype="decision", where=""):
@@ -112,9 +118,11 @@ _real_hvl = m._has_value_literal
 m._has_value_literal = lambda facts: True
 old2 = write(f"The service reads its config from docker-compose.yml.{F}docker-compose.yml",
              S1, title="service config source mut")
-new2 = write(f"The service now also binds port 9090, per docker-compose.yml.{F}docker-compose.yml · port 9090",
-             S2, title="service config source mut")
-check("without the gate, a different fact about the same file is wrongly absorbed", new2 == old2)
+mutated = f"The service now also binds port 9090, per docker-compose.yml.{F}docker-compose.yml · port 9090"
+check("without the value gate the W7 heuristic wrongly accepts the shared context",
+      m._same_replacement(note(old2), "service config source mut", mutated) == (True, "literals"))
+new2 = write(mutated, S2, title="service config source mut")
+check("the full-payload gate still preserves the independent source", new2 != old2 and note(old2).exists())
 m._has_value_literal = _real_hvl
 
 print("\n- F3: rule 2' does not fire on disagreeing facts blocks even when the prose is a substring -")
@@ -149,9 +157,11 @@ d = fresh()
 _real_uv_guard = m._unverified_values
 m._unverified_values = lambda desc: []
 old3 = write(f"The retry timeout is 10 seconds.{F}the retry timeout is 10 seconds", S1, title="pool size mut")
-new3 = write(f"The retry timeout is 10 seconds, raised temporarily to 99 seconds under load.{F}the retry timeout is 10 seconds",
-             S2, title="pool size mut")
-check("without the guard, the hallucinated '99 seconds' is silently absorbed as the same fact", new3 == old3)
+mutated = f"The retry timeout is 10 seconds, raised temporarily to 99 seconds under load.{F}the retry timeout is 10 seconds"
+check("without the value guard the W7 heuristic accepts the hallucinated value",
+      m._same_replacement(note(old3), "pool size mut", mutated) == (True, "literals"))
+new3 = write(mutated, S2, title="pool size mut")
+check("the full-payload gate still preserves the verified source", new3 != old3 and note(old3).exists())
 m._unverified_values = _real_uv_guard
 
 # ── F4: _unverified_values is whole-token membership, not substring ────────────────────────────
@@ -240,7 +250,7 @@ def judge_fixed(verdict):
 print("\n- F5: a failed supersede leaves the pair contested, not orphaned -")
 d = fresh()
 o = write(OLD_FACT, S1, title="pool retry")
-n = write(NEW_FACT, S2, title="pool retry")
+n = authorized_write(NEW_FACT, S2, title="pool retry")
 check("setup: contested", contested(o) == [n])
 _real_supersede = m.supersede_note
 m.supersede_note = lambda *a, **k: False
@@ -252,7 +262,7 @@ m.supersede_note = _real_supersede
 print("\n- mutation check: clearing the stamp separately before a failed retirement reproduces the orphan -")
 d = fresh()
 o = write(OLD_FACT, S1, title="pool retry mut")
-n = write(NEW_FACT, S2, title="pool retry mut")
+n = authorized_write(NEW_FACT, S2, title="pool retry mut")
 
 
 def _broken_order(p, new_stem, via="slug", extra_fields=None, cache=None):
@@ -271,9 +281,9 @@ m.supersede_note = _real_supersede
 print("\n- F10: one pair's write failure does not abort the rest of the queue -")
 d = fresh()
 o1 = write(OLD_FACT, S1, title="pool retry a")
-n1 = write(NEW_FACT, S2, title="pool retry a")
+n1 = authorized_write(NEW_FACT, S2, title="pool retry a")
 o2 = write(f"The retry backoff is 2 seconds.{F}the retry backoff is 2 seconds", S1, title="pool retry b")
-n2 = write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="pool retry b")
+n2 = authorized_write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="pool retry b")
 _real_write_atomic = m.write_atomic
 _calls: list = []
 
@@ -300,9 +310,9 @@ m.write_atomic = _real_write_atomic
 #: pair left exactly as it was, counted in errors, and 'left' still shows it.
 d = fresh()
 write(OLD_FACT, S1, title="pool retry a")
-write(NEW_FACT, S2, title="pool retry a")
+authorized_write(NEW_FACT, S2, title="pool retry a")
 write(f"The retry backoff is 2 seconds.{F}the retry backoff is 2 seconds", S1, title="pool retry b")
-write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="pool retry b")
+authorized_write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="pool retry b")
 _calls.clear()
 m.write_atomic = _raising_write_atomic
 try:
@@ -316,9 +326,9 @@ check("a write failing before any change: the run goes on, one error, and 'left'
 print("\n- F6: refresh_lock is called after every judge call -")
 d = fresh()
 write(OLD_FACT, S1, title="lock a")
-write(NEW_FACT, S2, title="lock a")
+authorized_write(NEW_FACT, S2, title="lock a")
 write(f"The retry backoff is 2 seconds.{F}the retry backoff is 2 seconds", S1, title="lock b")
-write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="lock b")
+authorized_write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="lock b")
 refreshes: list = []
 _real_refresh = m.refresh_lock
 m.refresh_lock = lambda: refreshes.append(1)
@@ -330,9 +340,9 @@ m.refresh_lock = _real_refresh
 print("\n- F6: a wall-clock budget stops the step, leaving the rest contested -")
 d = fresh()
 write(OLD_FACT, S1, title="clock a")
-write(NEW_FACT, S2, title="clock a")
+authorized_write(NEW_FACT, S2, title="clock a")
 write(f"The retry backoff is 2 seconds.{F}the retry backoff is 2 seconds", S1, title="clock b")
-write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="clock b")
+authorized_write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="clock b")
 _real_monotonic = cm.time.monotonic
 # call 1: the deadline computation itself (0.0 -> deadline 1.0). call 2: the first pair's
 # pre-check (0.5, still inside budget - that pair is judged). call 3+: the second pair's
@@ -355,7 +365,7 @@ d = fresh()
 pairs_od = []
 for i, t in enumerate(["stop a", "stop b", "stop c", "stop d"]):
     oo = write(f"Value is {10 + i}.{F}value is {10 + i}", S1, title=t, date=f"2026-06-0{i + 1}")
-    nn = write(f"Value is {90 + i}.{F}value is {90 + i}", S2, title=t, date=f"2026-06-0{i + 1}")
+    nn = authorized_write(f"Value is {90 + i}.{F}value is {90 + i}", S2, title=t, date=f"2026-06-0{i + 1}")
     pairs_od.append((oo, nn))
 res = cm.adjudicate_contested(apply=True, has_llm=True, judge=judge_fixed(None))
 check("stopped after 3 consecutive unanswered verdicts, none counted judged or charged",
@@ -367,9 +377,9 @@ check("the 4th pair was never even reached, still contested",
 print("\n- F6: the backend actually used per verdict is broken out in stats -")
 d = fresh()
 write(OLD_FACT, S1, title="backend a")
-write(NEW_FACT, S2, title="backend a")
+authorized_write(NEW_FACT, S2, title="backend a")
 write(f"The retry backoff is 2 seconds.{F}the retry backoff is 2 seconds", S1, title="backend b")
-write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="backend b")
+authorized_write(f"The retry backoff is 9 seconds.{F}the retry backoff is 9 seconds", S2, title="backend b")
 _i = {"n": 0}
 
 
@@ -392,7 +402,7 @@ o = write(OLD_FACT, SA_, title="gate test", date="2026-05-01")
 p_o = note(o)
 p_o.write_text(m._stamp_frontmatter(p_o.read_text(encoding="utf-8"), {"recurrence": 2, "sources": [SA_, SB_]}),
                encoding="utf-8")
-n = write(NEW_FACT, SB_, title="gate test", date="2026-05-09")      # session B is ALREADY a known source
+n = authorized_write(NEW_FACT, SB_, title="gate test", date="2026-05-09")      # session B is ALREADY a known source
 cm.adjudicate_contested(apply=True, has_llm=True, judge=judge_fixed(True))
 check("a known session merging in adds nothing extra - mirrors the write-time 'grew' gate",
       str(fm_of(n).get("recurrence")) == "2", str(fm_of(n)))
@@ -401,7 +411,7 @@ check("a known session merging in adds nothing extra - mirrors the write-time 'g
 print("\n- F13: a successful supersede pops the retired stem from the caller's cache -")
 d = fresh()
 o = write(OLD_FACT, S1, title="cache pop test")
-n = write(NEW_FACT, S2, title="cache pop test")
+n = authorized_write(NEW_FACT, S2, title="cache pop test")
 fake_cache = {o: {"ntype": "decision", "project": PROJ, "recurrence": 1},
               n: {"ntype": "decision", "project": PROJ, "recurrence": 1}}
 cm.adjudicate_contested(apply=True, has_llm=True, judge=judge_fixed(True), cache=fake_cache)
@@ -425,20 +435,24 @@ check("without the guard, {} silently overwrites the real cache (the bug)",
 
 # ── F2: the near-dup merge must not cluster a pair K8 is keeping apart ──────────────────────
 print("\n- F2: a contested/disputed pair is excluded from the near-dup merge, both members -")
-cache2 = {
-    "2026-06-01-proj-mistake-a": {"ntype": "mistake", "project": "proj", "title": "oom",
-        "desc": "cuda out of memory during the training loop", "vec": [1.0, 0.0], "recurrence": 1},
-    "2026-06-02-proj-mistake-b": {"ntype": "mistake", "project": "proj", "title": "oom2",
-        "desc": "cuda out of memory during the training loop", "vec": [1.0, 0.0], "recurrence": 1},
-}
+fresh()
+title = "out of memory"
+desc = "cuda out of memory during the training loop"
+first = write(desc, S1, date="2026-06-01", title=title, ntype="mistake")
+second = m.typed_stem("2026-06-02", PROJ, "mistake", title)
+legacy = note(first, "mistake").read_text(encoding="utf-8").replace(S1, S2).replace("2026-06-01", "2026-06-02")
+note(second, "mistake").write_text(legacy, encoding="utf-8")
+cache2 = {stem: {"ntype": "mistake", "project": PROJ, "title": title,
+                 "desc": desc, "vec": [1.0, 0.0], "recurrence": 1}
+          for stem in (first, second)}
 fl_no_exclude = [set(c) for c in cm.find_clusters(cache2)]
-check("setup: without exclude they would cluster (the merge this fix must NOT apply to a kept-apart pair)",
+check("setup: without exclude both source-backed exact payloads would cluster",
       any(set(cache2) <= c for c in fl_no_exclude), str(fl_no_exclude))
 fl_excluded = [set(c) for c in cm.find_clusters(cache2, exclude=set(cache2))]
 check("with both members excluded, no cluster forms", fl_excluded == [])
-fl_one = [set(c) for c in cm.find_clusters(cache2, exclude={"2026-06-01-proj-mistake-a"})]
+fl_one = [set(c) for c in cm.find_clusters(cache2, exclude={first})]
 check("excluding just ONE member still keeps the pair apart on the other side too",
-      not any("2026-06-02-proj-mistake-b" in c for c in fl_one))
+      not any(second in c for c in fl_one))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════
@@ -809,8 +823,8 @@ print("\n- also-fix: an empty old description absorbs a non-empty new one too (n
 d = fresh()
 e3 = write("", S1, title="bare title note 2")
 e4 = write("Now there is real content here.", S2, title="bare title note 2")
-check("empty-vs-anything absorbs in place, not a contested twin",
-      e4 == e3 and served(e3) == "Now there is real content here.")
+check("a changed empty payload stays separate from the new statement",
+      e4 != e3 and note(e3).exists() and served(e4) == "Now there is real content here.")
 check("_same_replacement reports it restated", m._same_replacement(note(e3), "bare title note 2",
       "Now there is real content here.") == (True, "restated"))
 
@@ -838,13 +852,14 @@ def _pre_fix_same_replacement(old_path, title, desc, supersedes_title="", contra
     return False, "unproven"
 
 
-m._same_replacement = _pre_fix_same_replacement
 d = fresh()
 e5 = write("", S1, title="bare title note mut")
+check("the historical W7 heuristic fails to recognize empty repeats without its empty carve-out",
+      _pre_fix_same_replacement(note(e5), "bare title note mut", "") == (False, "unproven")
+      and _real_same_repl(note(e5), "bare title note mut", "") == (True, "restated"))
 e6 = write("", S2, title="bare title note mut")
-check("with the pre-fix rule restored by hand, two empty writes wrongly mint a contested twin (the bug)",
-      e6 == f"{e5}-2" and contested(e5) == [e6])
-m._same_replacement = _real_same_repl
+check("an exact empty payload still refreshes in place without a contested twin",
+      e6 == e5 and contested(e5) is None)
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════
 # Also-fix: make_sandbox pins the three env-frozen K8 defaults, not just assumes them

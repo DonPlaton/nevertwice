@@ -37,10 +37,12 @@ def cosine(a, b, na: float | None = None) -> float:
     if not isinstance(a, list) or not isinstance(b, list) or len(a) != len(b):
         return 0.0
     try:
-        s = sum(x * y for x, y in zip(a, b))
+        # Keep separately rounded products and the same sum order. sumprod's
+        # extended precision can change admission at the recall thresholds.
+        s = sum(map(operator.mul, a, b))
         if na is None:
-            na = math.sqrt(sum(x * x for x in a))
-        nb = math.sqrt(sum(y * y for y in b))
+            na = math.sqrt(sum(map(operator.mul, a, a)))
+        nb = math.sqrt(sum(map(operator.mul, b, b)))
     except (TypeError, ValueError):
         return 0.0
     # a NaN/inf in a (malformed) cloud embedding would make every comparison False and

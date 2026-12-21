@@ -800,7 +800,14 @@ def _promote_cluster(cluster: list[dict], vecs: dict[str, list], apply: bool,
     # (embed_index.py, or a later session's incremental sync) caught it up - the pool A4 exists
     # to serve stayed silent for however long that took. Embedding here, right after the write,
     # closes that gap the same way every other writer already does it.
-    m.update_embeddings([(stem, ntype, m.UNIVERSAL_PROJECT, title, medoid["principle"], "")])
+    try:
+        indexed = m.update_embeddings([(stem, ntype, m.UNIVERSAL_PROJECT, title, medoid["principle"], "")])
+    except (m.CacheReadUnavailable, OSError) as exc:
+        raise m.CacheWriteUnavailable(
+            "The universal note was saved, but its search index is incomplete; preserve memory files and inspect storage.") from exc
+    if indexed is False:
+        raise m.CacheWriteUnavailable(
+            "The universal note was saved, but its search index is incomplete; preserve memory files and inspect storage.")
 
     if ntype == "mistake":
         _mint_global_guard(stem, title, medoid["principle"])
@@ -834,7 +841,7 @@ def _retire_dropped(cluster_member_stems: set, apply: bool) -> list[str]:
     """A live `universal` note whose `sources` no longer intersects ANY current candidate's
     stem at all - its contributing notes were retired, archived, or lost their principle - is
     archived exactly like `archive_old_typed` archives a note that aged out: moved to
-    `<folder>/Archive/`, dropped from the embed cache so it stops surfacing in recall."""
+    `<folder>/Archive/Superseded/`, excluded from recall and later embedding rebuilds."""
     retired = []
     for ntype in _PRINCIPLE_TYPES:
         folder = m.VAULT / m.TYPE_FOLDER[ntype]
@@ -848,62 +855,94 @@ def _retire_dropped(cluster_member_stems: set, apply: bool) -> list[str]:
             srcs = set(fm.get("sources") or ())
             if srcs and (srcs & cluster_member_stems):
                 continue          # still represented by at least one live current source
-            retired.append(p.stem)
             if apply:
-                arch = folder / "Archive"
-                arch.mkdir(exist_ok=True)
+                arch = folder / "Archive" / "Superseded"
                 try:
-                    m.os.replace(p, m._archive_dest(arch, p.name))
+                    arch.mkdir(parents=True, exist_ok=True)
+                    destination = m._archive_dest(arch, p.name)
+                    if destination.exists():
+                        raise FileExistsError(f"Retirement archive names exhausted for {p.name}")
+                    m.os.replace(p, destination)
                 except OSError as e:
                     m.log(f"principles: retire failed for {p.name}: {e}")
                     continue
-                cache = m.load_embed_cache()
-                if p.stem in cache:
-                    cache.pop(p.stem, None)
-                    m.save_embed_cache(cache)
+                try:
+                    cache = m.load_embed_cache()
+                    if p.stem in cache:
+                        cache.pop(p.stem, None)
+                        if m.save_embed_cache(cache) is False:
+                            raise m.CacheWriteUnavailable(
+                                "The universal note was archived, but its search index is incomplete; preserve memory files and inspect storage.")
+                    if m.sync_scale_index(delete=[p.stem]) is False:
+                        m._mutation_publication_failed()
+                except (m.CacheReadUnavailable, OSError) as exc:
+                    raise m.CacheWriteUnavailable(
+                        "The universal note was archived, but its search index is incomplete; preserve memory files and inspect storage.") from exc
+            retired.append(p.stem)
     return retired
+
+
+class PromotionBusy(RuntimeError):
+    """Another writer owns the vault required for principle promotion."""
 
 
 def promote(apply: bool = False) -> dict:
     """Run the whole A5 pipeline once. `apply=False` (the default, and `--dry`) computes and
     reports everything but writes nothing - the same dry-run discipline
-    `consolidate_memory.py` itself uses."""
-    candidates = _rescan(_live_principle_candidates())
-    vecs = _embed(candidates) if candidates else {}
-    clusters = _cluster(candidates, vecs)
-    #: Built ONCE per run, shared across every cluster's provenance check (the plan's own
-    #: "build it once per promote run and cache it by project") - re-walking a project's whole
-    #: note corpus per cluster would be quadratic in the number of clusters sharing a project.
-    vocab_cache: dict[str, set] = {}
-    results = [_promote_cluster(c, vecs, apply, vocab_cache) for c in clusters]
-    # A cluster that failed token provenance was never actually promoted - its members must
-    # NOT count as "current" for retirement purposes, or an existing universal note from a
-    # PRIOR run (before this cluster started failing provenance) would wrongly look "still
-    # represented" and survive. Only a genuinely promoted/refreshed cluster keeps its sources
-    # alive for `_retire_dropped` below.
-    all_current_members: set = set()
-    for c, r in zip(clusters, results):
-        if r["action"] in ("promoted", "refreshed"):
-            all_current_members.update(m2["stem"] for m2 in c)
-    retired = _retire_dropped(all_current_members, apply)
-    return {
-        "candidates": len(candidates),
-        "clusters": len(clusters),
-        "promoted": sum(1 for r in results if r["action"] == "promoted"),
-        "refreshed": sum(1 for r in results if r["action"] == "refreshed"),
-        "refused": sum(1 for r in results if r["action"] == "refused"),
-        "rejected_single_project_token": sum(
-            1 for r in results if r["action"] == "rejected_single_project_token"),
-        "retired": len(retired),
-        "results": results,
-        "retired_stems": retired,
-    }
+    `consolidate_memory.py` itself uses. Apply holds the shared writer lease,
+    borrowing an existing lease when called by consolidation."""
+    owns_lease = apply and not m.holds_lock()
+    if owns_lease and not m.acquire_lock(timeout_s=120):
+        raise PromotionBusy("Vault lock busy - another writer is active; retry principle promotion later.")
+    try:
+        if apply and not m._cache_generation_safe():
+            raise m.CacheWriteUnavailable("Search cache is incomplete; preserve memory files and inspect storage.")
+        candidates = _rescan(_live_principle_candidates())
+        vecs = _embed(candidates) if candidates else {}
+        clusters = _cluster(candidates, vecs)
+        #: Built ONCE per run, shared across every cluster's provenance check (the plan's own
+        #: "build it once per promote run and cache it by project") - re-walking a project's whole
+        #: note corpus per cluster would be quadratic in the number of clusters sharing a project.
+        vocab_cache: dict[str, set] = {}
+        results = [_promote_cluster(c, vecs, apply, vocab_cache) for c in clusters]
+        # A cluster that failed token provenance was never actually promoted - its members must
+        # NOT count as "current" for retirement purposes, or an existing universal note from a
+        # PRIOR run (before this cluster started failing provenance) would wrongly look "still
+        # represented" and survive. Only a genuinely promoted/refreshed cluster keeps its sources
+        # alive for `_retire_dropped` below.
+        all_current_members: set = set()
+        for c, r in zip(clusters, results):
+            if r["action"] in ("promoted", "refreshed"):
+                all_current_members.update(m2["stem"] for m2 in c)
+        retired = _retire_dropped(all_current_members, apply)
+        return {
+            "candidates": len(candidates),
+            "clusters": len(clusters),
+            "promoted": sum(1 for r in results if r["action"] == "promoted"),
+            "refreshed": sum(1 for r in results if r["action"] == "refreshed"),
+            "refused": sum(1 for r in results if r["action"] == "refused"),
+            "rejected_single_project_token": sum(
+                1 for r in results if r["action"] == "rejected_single_project_token"),
+            "retired": len(retired),
+            "results": results,
+            "retired_stems": retired,
+        }
+    finally:
+        if owns_lease:
+            m.release_lock()
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     apply = "--apply" in argv
-    summary = promote(apply=apply)
+    try:
+        summary = promote(apply=apply)
+    except PromotionBusy as exc:
+        print(f"[principles] {exc}", file=sys.stderr)
+        return 2
+    except m.CacheWriteUnavailable as exc:
+        print(f"[principles] {exc}", file=sys.stderr)
+        return 3
     verb = "would promote" if not apply else "promoted"
     print(f"[principles] {summary['candidates']} candidate(s), {summary['clusters']} cluster(s) "
          f"- {verb} {summary['promoted']}, refreshed {summary['refreshed']}, "

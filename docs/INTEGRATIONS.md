@@ -1,8 +1,9 @@
 # Integrations
 
-Nevertwice works with **any** agent; Claude Code is only the zero-config case. The stdlib-only core exposes one
-in-process Python API (`nevertwice.api`); the framework adapters and the generic capture helpers
-are thin shims over it. Nothing here is required by the core; install only what you use.
+Nevertwice exposes a stdlib-only Python API (`nevertwice.api`), MCP tools and session-capture
+helpers. Claude Code has native hooks; other clients use the documented MCP, watch or framework
+integration paths. Automatic capture and intervention delivery depend on that integration.
+Optional adapters are not required by the core; install only what you use.
 
 > **Just want the config block to paste?** [AGENT_CONFIGS.md](AGENT_CONFIGS.md) has one per host - Claude Code, Cursor, Codex CLI,
 > Claude Desktop, Zed - plus how to tell whether it took. This page is the longer form:
@@ -29,13 +30,13 @@ capture_session(transcript_text, project="myproj", agent="my-bot")
 and falls back to lexical search when the GPU/Ollama is busy. `remember` writes a typed note.
 `capture_session` runs the full extraction pipeline (Patterns / Mistakes / Decisions + Context).
 
-## Active Memory: memory that acts (the differentiator, on every agent)
+## Active Memory: guards, anticipation and impact checks
 
-Most memory is something you *read* - it taxes every turn with injected text. Nevertwice also
-*acts*, and stays silent until it has something worth saying, so it costs **zero context tokens
-until an intervention earns its place**. All three interventions are on the Python API **and** the MCP
-server, so Cursor / Cline / Codex / Zed / any MCP client get the same active memory Claude Code gets. Full
-thesis + measurements: [`research/ACTIVE_MEMORY.md`](../research/ACTIVE_MEMORY.md).
+An idle guard adds no context text. Session-start context, recall, anticipation, extraction and
+embedding have separate budgets and costs. The three intervention APIs below are available through
+Python and MCP. A client or integration must invoke them at the relevant point in its workflow;
+connecting MCP alone does not provide Claude Code's native hook behavior.
+Design and historical measurements: [`research/ACTIVE_MEMORY.md`](../research/ACTIVE_MEMORY.md).
 
 ```python
 from nevertwice.api import guards_check, anticipate, what_breaks
@@ -51,12 +52,12 @@ anticipate("refactoring the orchestrator, touching prism_orchestrator.py", proje
 print(what_breaks("prism-orchestrator", project="myproj"))     # downstream impacts + failure modes
 ```
 
-From any MCP client the same three are `memory_guard_check`, `memory_anticipate`, and
-`memory_what_breaks`. On a task series, active interventions match always-inject's
-error-prevention for **31× fewer memory tokens** (withdrawn at stage D: the simulation's writer changed, the next campaign re-derives it)
-([`research/ACTIVE_MEMORY.md`](../research/ACTIVE_MEMORY.md)); the live repeat-error figure that
-stood here was withdrawn in 2026-08 with the rest of the paid-API corpus - `python
-tools/check_freshness.py --list-stale` says why.
+The MCP tool names are `memory_guard_check`, `memory_anticipate`, and `memory_what_breaks`.
+The historical 31× token-saving claim was withdrawn at stage D after the simulation's writer
+changed. The earlier live repeat-error figure was also withdrawn in 2026-08 with the paid-API
+corpus. Neither is current evidence of savings; see
+[`research/ACTIVE_MEMORY.md`](../research/ACTIVE_MEMORY.md) and
+`python tools/check_freshness.py --list-stale` for the historical record.
 
 Three more calls sit on the same surface. `api.anticipate_feedback(stem, outcome)` tells axis B
 whether a warning `helped` or was a `false_alarm`, so a predictor that cries wolf goes quiet (MCP:
@@ -104,9 +105,16 @@ Letta MemFS archive, and generic Markdown/JSONL. Each imported note carries `imp
 imported claim never passes for one this store worked out itself, and an unknown timestamp stays
 empty rather than quietly becoming today. `--dry-run` prints the counts and the provenance gaps
 and writes nothing; every real import records a batch that `--revert` can undo. Revert is a dry
-run by default and re-checks each note's own stamp before deleting, so it will not remove a note
-that has since been edited, superseded, or claimed by a later import. Round-tripped per source
-from recorded fixtures in [`tests/fixtures/migrate/`](../tests/fixtures/migrate/README.md).
+run by default and re-checks each note's own stamp before removing it from the live store, so it
+will not remove a note that has since been edited, superseded, or claimed by a later import.
+An applied revert holds the store lock, records its plan and moves the notes into
+`.migration_revert_backups/` inside the store before updating search. Backups retain the original
+bytes with a `.md.saved` suffix so they are not discovered as live Markdown notes. The backup
+directory and its manifest are retained. If an operation is incomplete, it returns an error and leaves the
+pending record and files for inspection; it does not automatically retry or restore them. The
+JSON output names the backup paths. A later vault Git snapshot can include these backups, and an
+enabled Git push can send them to the configured remote. Round-tripped per source from recorded fixtures in
+[`tests/fixtures/migrate/`](../tests/fixtures/migrate/README.md).
 
 `nevertwice-hosts` answers the wiring question for every agent at once: where this host's
 sessions live on **this** machine, whether Nevertwice is attached, and how to undo it. Four

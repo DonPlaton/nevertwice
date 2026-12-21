@@ -1,21 +1,18 @@
 <div align="center">
 
-<img src="docs/banner.png" alt="Nevertwice: proactive, local-first memory for AI coding agents that acts before your agent repeats a mistake · plain Markdown + Git · zero dependencies · private by default" width="880">
+<img src="docs/banner.png" alt="Nevertwice: memory that acts before mistakes repeat. A path leaves a loop after an orange marker; project lessons stay in Markdown and Git, with zero core dependencies." width="880">
 
 # Nevertwice
 
-### Attention-native memory for AI coding agents, built around how transformers actually read context.
+### Keep project lessons across sessions. Catch past mistakes before the next edit.
 
-*Language models lose accuracy when every prompt is padded with noisy chunks, undated snippets or
-retracted values. Nevertwice v3 stays silent at 0 context tokens until a guard fires. Behind the
-guard sits a two-tier store: Tier 1 holds distilled facts with `[Prior YYYY-MM-DD: ...]` value
-history, Tier 2 holds dated, role-tagged verbatim episodes. Calibrated Z-score fusion ranks both,
-and an epistemic modality gate separates a `[Confirmed fact]` from a `[Hypothetical / Assistant
-suggestion]`. Modes switch automatically: `NEVERTWICE_EXTRACT_MODE=auto` picks `code` for software
-engineering and `all` for personal, biographical and research sessions. The store is plain Markdown
-in a git repo you own.*
+*Nevertwice turns agent sessions into durable Markdown notes under Git. Hybrid recall brings back
+relevant lessons; guards check an edit against past mistakes and warn on a match. An idle guard
+adds no context tokens. Session-start context and task-aware recall have their own token budgets.
+Distilled notes and dated, role-tagged episodes preserve what happened and when; `auto` selects
+coding or all-domain extraction from the transcript. [How it works](docs/ARCHITECTURE.md).*
 
-**No database. No server. No account. No telemetry. Zero pip dependencies.**
+**No external database. No account. No telemetry. Zero core pip dependencies.**
 
 [![tests](https://github.com/DonPlaton/nevertwice/actions/workflows/ci.yml/badge.svg)](https://github.com/DonPlaton/nevertwice/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/DonPlaton/nevertwice/actions/workflows/codeql.yml/badge.svg)](https://github.com/DonPlaton/nevertwice/actions/workflows/codeql.yml)
@@ -23,7 +20,7 @@ in a git repo you own.*
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](#install)
 [![Core deps](https://img.shields.io/badge/core%20deps-0%20(stdlib)-orange)](#privacy)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Evidence](https://img.shields.io/badge/evidence-every%20number%20traced%20to%20its%20commit-blueviolet)](#the-evidence)
+[![Evidence](https://img.shields.io/badge/evidence-methods%20and%20limitations-blueviolet)](#the-evidence)
 [![Active Memory](https://img.shields.io/badge/active%20memory-0--token%20guards-2ea043)](#memory-that-acts)
 
 ```bash
@@ -52,43 +49,43 @@ untouched.</sub>
 Your agent starts every session from zero: same files re-read, same gotchas rediscovered, and now
 and then Tuesday's mistake repeated. Nevertwice watches each session, distils the durable lessons
 into short Markdown notes, commits them to git, and feeds the relevant ones back. That much is a
-better **library**, and the systems in [COMPARISON.md](docs/COMPARISON.md) all stop there -
-retrieve, inject, tax every turn. We measured that axis to its end and found it
-[reader-bound and commoditizing](research/QA_ACCURACY.md): the LLM, not the memory, is the variable.
-So the interventions are the product, and each one is token-budgeted:
+useful **library**. The next step is to make that experience actionable: a warning at the edit
+where it matters, with the source lesson attached. [COMPARISON.md](docs/COMPARISON.md) describes
+the alternatives; [QA_ACCURACY.md](research/QA_ACCURACY.md) separates retrieval from reader ability.
+Each intervention is token-budgeted:
 
 - **Guards** - a pattern distilled from a past mistake, checked against the edit before your agent writes
-  it; one line fires on a match, at **zero context tokens until it does**. Measured ([GUARD_BENCH.md](research/GUARD_BENCH.md)):
-  a linter wins on generic repeats; on the project-specific ones only memory knows, guards catch about two and a half times as many, at a false alarm on a fifth of **that same class's** clean calls where a linter pays none - re-measured on 2026-09-23 by the post-review campaign.
+  it; one line fires on a match, at **zero context tokens until it does**. The
+  [guard study](research/GUARD_BENCH.md) records the generic-versus-project-specific trade-off
+  and false alarms; its historical results are not a new measurement of this repaired tree.
   Advisory until corroborated, self-retiring on false positives, always overridable: memory proposes, reality disposes.
 - **Anticipation** - predicts the failure the current plan is heading toward by resemblance to past
   ones, and surfaces *one* precise warning. Spend is proportional to risk, not paid per turn.
 - **Counterfactual** - *"what breaks if I change X?"*, answered from an induced causal graph
   instead of by recalling every note that mentions the entity.
 
-Every intervention cites the note it was born from, is overridable in one line, and is off by
-default where it could be noisy. All three are on the Python API **and** the MCP server, so they
-work on every agent ([INTEGRATIONS.md](docs/INTEGRATIONS.md)).
+Guard provenance is inspectable in the ledger, and warnings can be overridden. All three
+mechanisms are on the Python API **and** the MCP server. Automatic capture and delivery vary
+by client; use the actual integration recipe ([INTEGRATIONS.md](docs/INTEGRATIONS.md)).
 
 ## The evidence
 
-Small samples, run by one person: the harness is in the repo, the raw results are committed, and
-[every number here resolves to one](research/evidence_manifest.json).
+The repaired-engine comparison completed its approved matrix across LongMemEval-S,
+LoCoMo and MemoryArena Physics, using five systems.
+All use DeepSeek Flash; vector systems share stock bge-m3. **General superiority is
+not established.** Never Twice clears the fixed superiority threshold on the primary
+LoCoMo metric against three rivals, but not Mem0; the other corpora remain inconclusive.
+Native budgets differ, this is one pass, and the timeout policy was amended after observation.
+These results describe the pinned snapshot in the report. Subsequent fixes have not yet
+received a fresh full capture-to-answer comparison.
+[Results, configurations and limits](docs/remeasurement-2026-10-30/README.md) ·
+[Repair and audit history](docs/REMEASUREMENT.md).
 
-<img src="docs/v3-scoreboard.svg" alt="Campaign v3 scoreboard comparing Nevertwice v3 against Mem0, LangMem, Graphify, and Claude Code Memory on LongMemEval S1 and LoCoMo S4, plus token economy and nevertwice-embed v2 results." width="880">
+<img src="docs/remeasurement-2026-10-30/paired-contrasts.web.png" alt="All twelve paired score differences for the completed repaired-engine comparison, with simultaneous cluster-bootstrap intervals and sample sizes. The three benchmarks stay separate; negative and uncertain effects are visible." width="880">
 
-**Campaign v3 (Stage D + A6, 2026-10-26).** Five systems, one frozen reader and judge
-(`deepseek-flash`), one `bge-m3` embedder, hash-pinned corpora. [Full report](research/v3/REPORT-V3-STAGE-D-RU.md) · [Embed v2 eval](research/embed_universal/heldout/v2_3axis_eval.json).
-
-```text
-System                            S1 LongMemEval (B / K / V)   S4 LoCoMo (J1 / F1)      S4 Write Cost
---------------------------------  ---------------------------  -----------------------  ----------------------------
-Nevertwice v3 (allmode A6.7)      5/5  ·  5/5  ·  5/5          25/25 (F1 53.0%)         19+25 calls  /    56,016 tok
-Mem0 (mem0ai v2)                  3/5  ·  2/5  ·  3/5          21/25 (F1 49.8%)         419+25 calls / 3,725,884 tok
-LangMem (langmem v0)              2/5  ·  1/5  ·  1/5          20/25 (F1 23.5%)         19+25 calls  /    93,067 tok
-Graphify (v0_9_93 expand/query)   1/5  ·  0/5  ·  0/5          19/25 / 11/25            1+25 calls   /    19,025 tok
-Claude Code Memory (v2_1_304)     2/5  ·  n/a  ·  2/5           7/25 (F1  9.2%)         29+25 calls  /    71,552 tok
-```
+The earlier [development pilot](research/v3/REPORT-V3-STAGE-D-RU.md) predates the
+evidence-integrity fixes and reused development cases. Its counts and results remain
+in that historical report; the [release review](docs/RELEASE_REVIEW.md) explains the limits.
 
 **Audit history.** The 2026-07 head-to-head was **Withdrawn 2026-08**: its corpus could not be
 identified after the fact. The second campaign's acting row was withdrawn on 2026-09-26: stage D changed the simulation's writer, so the token ratio no longer describes this code; the rest of that campaign's rows went the day before, for the same reason. Each withdrawn claim
@@ -110,13 +107,13 @@ clear and the results we deleted rather than shipped: [BENCHMARKS.md](docs/BENCH
 
 ## How it works
 
-<p align="center"><img src="docs/architecture.svg" alt="Two lanes. Write time, left to right: your session in any agent; capture through a hook, an MCP call, the watch daemon or ingest; distil into mistakes, patterns and decisions; store as Markdown under git that you own. Read time: the same store; retrieve by semantic and lexical search behind a calibrated abstention gate; decide against a token budget, which may abstain; act. Act is the intervention point, where a guard fires, anticipation warns, or a counterfactual is answered. Capture, decide and act cost no context tokens until something fires, and every stage except act stays on your machine by default." width="880"></p>
+<p align="center"><img src="docs/architecture.svg" alt="Write time: capture an agent session, distil project lessons and store them as Markdown under Git. Read time: hybrid search retrieves relevant evidence within a context budget; guards check later edits and warn on a match. Storage is local. Extraction uses the configured cloud or local backend; extraction, embeddings and recall have their own costs." width="880"></p>
 
 Your agent's memory is a folder of Markdown notes in a git repo, and you own every byte: open it
 in Obsidian, grep it, diff it, `git pull` it to another machine, delete a note you disagree with.
 Recall is hybrid - semantic over local embeddings, fused with lexical, behind a calibrated
-abstention gate, so a nonsense query returns *"no confident match"* rather than a confident wrong
-answer. A newer lesson that contradicts an older one retires it at write time.
+abstention gate that can withhold weak matches. A newer lesson that contradicts an older one
+can retire it at write time.
 Details: [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Privacy
@@ -128,8 +125,8 @@ network calls are the ones you configured, and `NEVERTWICE_LOCAL_ONLY` pins proj
 
 ## Any agent
 
-Claude Code is the zero-config case: `install.py` wires the capture, recall and guard hooks, and
-capture is automatic from then on. Agents that write sessions to disk (Codex, Cline, Roo, Aider,
+Claude Code has native hooks: `install.py` wires capture, recall and guards; automatic extraction
+needs a configured backend. Agents that write sessions to disk (Codex, Cline, Roo, Aider,
 Gemini CLI) are covered by the `nevertwice-watch` daemon; any MCP client - Cursor, Claude Desktop,
 Zed - talks to `nevertwice-mcp`. From Python, wrap your client with `auto_capture(client)` or let
 the agent write its own lessons through `remember_lessons`, with no extraction model at all.
@@ -152,7 +149,7 @@ With no backend at all, extraction pauses loudly (sessions are kept and retried,
 recall runs on lexical search until an embedder shows up. The five-minute walkthrough is in
 [QUICKSTART.md](QUICKSTART.md); every environment variable is in [CONFIG.md](docs/CONFIG.md).
 
-Contributing: `pip install -e ".[dev]"`, then `python -m pytest -q`. Three hundred sixty-three hermetic suites -
+Contributing: `pip install -e ".[dev]"`, then `python -m pytest -q`. Four hundred ninety-two hermetic suites -
 LLMs, embedders, the optional reranker, network and GPU execution are disabled or mocked, and a lint
 fails the build if a script reaches a memory store without declaring which store it means. CI runs
 them on Linux, Windows and macOS across four Python versions. One is a golden store - same sessions

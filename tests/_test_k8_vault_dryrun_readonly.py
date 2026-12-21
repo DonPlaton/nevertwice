@@ -181,8 +181,8 @@ S2 = "2026-09-03-1100-k8v-session-bbbbbbbb"
 S3 = "2026-09-05-1200-k8v-session-cccccccc"
 
 
-def note(title, desc, date, ntype="decision", session=S1):
-    return m.write_typed_note(m.TYPE_FOLDER[ntype], {"title": title, "description": desc}, "k8v", date, ["t"], ntype,
+def note(title, desc, date, ntype="decision", session=S1, **extra):
+    return m.write_typed_note(m.TYPE_FOLDER[ntype], {"title": title, "description": desc, **extra}, "k8v", date, ["t"], ntype,
                               session_stem_=session)
 
 
@@ -198,9 +198,10 @@ check("the parsers the dry run uses are not in it",
 
 d = make_sandbox(m, "k8v_", offline=True)
 m.generate_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no real call in this suite"))
-# (i) other day, proven replacement -> the earlier note retires into Superseded/ (branch r)
-note("http client timeout", f"The HTTP client timeout is 30 seconds.{F}the http client timeout is 30 seconds", "2026-09-01")
-note("http client timeout", f"The HTTP client timeout is 30 seconds, raised from 10.{F}the http client timeout is 30 seconds · raised from 10", "2026-09-03", session=S2)
+# (i) other day, exact repeat -> the earlier note retires into Superseded/ (branch r)
+timeout = f"The HTTP client timeout is 30 seconds.{F}the http client timeout is 30 seconds"
+note("http client timeout", timeout, "2026-09-01")
+note("http client timeout", timeout, "2026-09-03", session=S2)
 # (ii) other day, unproven -> a -2 sibling, the earlier note stamped contested
 note("primary database", f"The primary database is PostgreSQL 16.{F}postgresql 16", "2026-09-01", ntype="pattern")
 note("primary database", f"The primary database is MySQL 8.{F}mysql 8", "2026-09-03", ntype="pattern", session=S2)
@@ -210,9 +211,10 @@ note("upload size limit", "The upload size limit check was reviewed and found to
 # (iv) same day, another session, disagreeing literals -> a -2 sibling (branch d kept apart)
 note("cache backend", f"The cache backend is Redis 7.{F}redis 7", "2026-09-04", ntype="pattern")
 note("cache backend", f"The cache backend is Memcached.{F}memcached", "2026-09-04", ntype="pattern", session=S2)
-# (iv') same day, restated -> absorbed in place with a `## Previous statement`
+# (iv') same day, explicitly superseded -> absorbed in place with a `## Previous statement`
 note("retry policy", f"Retries use exponential backoff.{F}exponential backoff", "2026-09-05")
-note("retry policy", f"Retries use exponential backoff with jitter, three attempts.{F}exponential backoff · three attempts", "2026-09-05", session=S3)
+note("retry policy", f"Retries use exponential backoff with jitter, three attempts.{F}exponential backoff · three attempts",
+     "2026-09-05", session=S3, supersedes="retry policy")
 # (v) outside the window
 note("old thing", "An old decision from June.", "2026-06-01")
 files_before = fingerprint(d)

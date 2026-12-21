@@ -100,12 +100,12 @@ late-interaction style) is the one cut that needs explanation, because it *did* 
 stand: it lifted R@5 to 0.814. We still do not ship it, for a principled reason. The gain
 comes entirely from the documents being long: a LongMemEval session is thousands of tokens
 of raw dialogue, and a single vector for the whole thing is blurry, so scoring the best
-chunk recovers the buried evidence turn. Nevertwice does not store raw sessions. It stores
-distilled notes, each about one screen, already concentrated on the durable fact. For a
-short note the whole-note vector already is the focused signal, so chunking it gives roughly
-one chunk and the gain collapses while the cost (several vectors per note, a larger index)
-stays. In other words, our distillation front-end already buys what late-interaction buys
-elsewhere. Shipping chunk-dense would be paying twice. It remains here as a measured finding.
+chunk recovers the buried evidence turn. The decision assumed short distilled notes,
+where another chunking pass would often produce only one chunk while adding index
+and implementation costs. Current Nevertwice also stores bounded, dated source episodes.
+This historical stand did not measure the current episode tier, so its gain and the
+decision above do not establish the benefit or cost of further chunking that tier.
+The original result remains historical; no new episode-tier measurement is claimed here.
 
 ## Launch-round R&D: four more axes, one win, three honest negatives
 

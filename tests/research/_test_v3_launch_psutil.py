@@ -182,6 +182,11 @@ try:
     w1_inter_gone = TMP / "w1_inter_gone"
     w1_connected = TMP / "w1_connected"
     w1_done = TMP / "w1_done"
+    w1_fixture_dir = C.polygon_root / "fixtures" / "w1"
+    w1_fixture_dir.mkdir(parents=True, exist_ok=False)
+    w1_grand_path = w1_fixture_dir / "grandchild.py"
+    w1_inter_path = w1_fixture_dir / "intermediate.py"
+    w1_outer_path = w1_fixture_dir / "outer.py"
     grand = (f"import pathlib, socket, time; p_gone = pathlib.Path({str(w1_inter_gone)!r}); "
              f"p_conn = pathlib.Path({str(w1_connected)!r}); p_done = pathlib.Path({str(w1_done)!r}); "
              "t0 = time.monotonic()\n"
@@ -189,18 +194,21 @@ try:
              f"s = socket.create_connection(('127.0.0.1', {PORT})); p_conn.write_bytes(b'1')\n"
              "while not p_done.exists() and time.monotonic() - t0 < 30: time.sleep(0.05)\n"
              "s.close()")
-    inter = (f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {grand!r}], "
+    w1_grand_path.write_text(grand, encoding="utf-8", newline="\n")
+    inter = (f"import subprocess, sys; subprocess.Popen([sys.executable, {str(w1_grand_path)!r}], "
              "creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), stdin=subprocess.DEVNULL, "
              "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)")
-    outer = (f"import pathlib, subprocess, sys, time; subprocess.run([sys.executable, '-c', {inter!r}]); "
+    w1_inter_path.write_text(inter, encoding="utf-8", newline="\n")
+    outer = (f"import pathlib, subprocess, sys, time; subprocess.run([sys.executable, {str(w1_inter_path)!r}]); "
              f"pathlib.Path({str(w1_inter_gone)!r}).write_bytes(b'1'); "
              f"p_done = pathlib.Path({str(w1_done)!r}); t0 = time.monotonic()\n"
              "while not p_done.exists() and time.monotonic() - t0 < 30: time.sleep(0.05)")
+    w1_outer_path.write_text(outer, encoding="utf-8", newline="\n")
     unit = L.make_unit_dirs(C, "s", "r", "a", "u-orphan")
     env = L.build_env(C, parent_env=os.environ, unit=unit, path_dirs=[Path(sys.executable).parent], declared={},
                       catcher_url="http://127.0.0.1:47003")
     W.begin_check("chk-orphan")
-    kid = L.spawn(C, [sys.executable, "-c", outer], env=env, cwd=unit.cwd, record={"role": "test"},
+    kid = L.spawn(C, [sys.executable, str(w1_outer_path)], env=env, cwd=unit.cwd, record={"role": "test"},
                   parent_env=os.environ, catcher_url="http://127.0.0.1:47003", witnesses=W)
     try:
         wait_until(w1_connected.exists, timeout=20.0)

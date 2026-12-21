@@ -16,6 +16,7 @@ scripted verdict; the real one is measured in research/results/k8_judge_eval.jso
 import _env_guard  # noqa: F401
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nevertwice"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,9 +51,16 @@ def judge(verdict):
     return fake
 
 
+def deferred_note(title, ntype, description, date, *, session=None):
+    with patch.object(m, "EXPLICIT_RETIRE", "judge"):
+        return m.write_typed_note(m.TYPE_FOLDER[ntype],
+                                  {"title": f"{title} revised", "description": description, "supersedes": title},
+                                  "k8p", date, ["t"], ntype, session_stem_=session)
+
+
 def pair(title="http client timeout", ntype="decision", old_desc=OLD, new_desc=NEW, d1="2026-06-01", d2="2026-06-09"):
     o = m.write_typed_note(m.TYPE_FOLDER[ntype], {"title": title, "description": old_desc}, "k8p", d1, ["t"], ntype, session_stem_=SA)
-    n = m.write_typed_note(m.TYPE_FOLDER[ntype], {"title": title, "description": new_desc}, "k8p", d2, ["t"], ntype, session_stem_=SB)
+    n = deferred_note(title, ntype, new_desc, d2, session=SB)
     return o, n
 
 
@@ -174,7 +182,7 @@ o = m.write_typed_note("Decisions", {"title": "cache backend", "description": "u
 arch = d / "Decisions" / "Archive"
 arch.mkdir()
 (d / "Decisions" / f"{o}.md").rename(arch / f"{o}.md")
-n = m.write_typed_note("Decisions", {"title": "cache backend", "description": "use memcached for the cache"}, "k8p", "2026-09-10", ["t"], "decision")
+n = deferred_note("cache backend", "decision", "use memcached for the cache", "2026-09-10")
 check("the archived earlier note is stamped where it lives", fm(o, where="Archive").get("contested") == [n])
 res = cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))
 check("the judge retires it into Archive/Superseded/ with valid_to",
@@ -228,7 +236,7 @@ o = m.write_typed_note("Decisions", {"title": "queue backend", "description": f"
 arch = d / "Decisions" / "Archive"
 arch.mkdir(exist_ok=True)
 (d / "Decisions" / f"{o}.md").rename(arch / f"{o}.md")
-n = m.write_typed_note("Decisions", {"title": "queue backend", "description": f"jobs go through nats.{F}nats"}, "k8p", "2026-05-01", ["t"], "decision")
+n = deferred_note("queue backend", "decision", f"jobs go through nats.{F}nats", "2026-05-01")
 (d / "Decisions" / f"{n}.md").rename(arch / f"{n}.md")          # the newer note aged into Archive/ too
 res = cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))
 check("a pair whose newer note is itself archived is still judged, not dropped as gone",
@@ -253,13 +261,10 @@ check("the run reports the tokens its verdicts cost", (res["prompt_tokens"], res
 print("\n- mutation check: a scan that misses the stamp is caught -")
 d = fresh()
 o, n = pair()
-#: The run reads both stamps in one walk (#13, 2026-09-23), so that walk is what is blinded.
-_real = m._iter_contested_both
-m._iter_contested_both = lambda project=None: ([], [])
-try:
+#: Blind the reverse-stamp scan and recovery from the durable forward claim.
+with (patch.object(m, "_iter_contested_both", return_value=([], [])),
+      patch.object(cm, "_pending_replacement_pairs", return_value=())):
     res = cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))
-finally:
-    m._iter_contested_both = _real
 check("with the scan blinded no pair is found - the suite above would redden", res["pairs"] == 0 and fm(o).get("contested") == [n])
 
 print("\n- a run of retirements writes the vector cache once, not once a pair -")
@@ -497,6 +502,16 @@ def rewrite_desc(stem, old_text, new_text):
     fp.write_text(body.replace(old_text, new_text), encoding="utf-8")
 
 
+def renew_corrected_claim(old_stem, new_stem):
+    # Refresh the exact corrected assertion through real admission, preserving the
+    # predecessor's original reverse-list fixture for the requeue paths below.
+    predecessor = m.VAULT / "Decisions" / f"{old_stem}.md"
+    before = m._contested_of(fm(old_stem))
+    refreshed = deferred_note("http client timeout", "decision", FIXED_NEW, "2026-06-09", session=SB)
+    assert refreshed == new_stem, "renewal must reuse the corrected note"
+    cm._set_contested(predecessor, before)
+
+
 d = fresh()
 o, n = pair(old_desc=VETO_OLD, new_desc=VETO_NEW)
 res = cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))
@@ -513,6 +528,10 @@ check("unchanged text: no call, still disputed - the reason the stamp exists",
       and res.get("requeued") == 0, str(res))
 
 rewrite_desc(n, VETO_NEW, FIXED_NEW)          # the newer note now carries the value, verified
+protected = cm.adjudicate_contested(apply=False, has_llm=True, judge=judge(True))
+assert protected.get("requeued") == 1 and protected["judged"] == 0 and not SEEN
+assert fm(o).get("disputed") == [n] and not fm(o).get("contested")
+renew_corrected_claim(o, n)
 plan = cm.adjudicate_contested(apply=False, has_llm=True, judge=judge(True))
 check("a dry run names the pair it would put back, and writes nothing",
       plan.get("requeued") == 1 and fm(o).get("disputed") == [n], str(plan))
@@ -539,6 +558,7 @@ check("a dispute without hashes is baselined, not re-judged",
       res["judged"] == 0 and not SEEN and res.get("baselined") == 1
       and isinstance(fm(o).get("disputed_at"), dict) and n in fm(o)["disputed_at"], str(res))
 rewrite_desc(n, VETO_NEW, FIXED_NEW)
+renew_corrected_claim(o, n)
 res = cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))
 check("and a change after the baseline puts it back on the queue",
       res.get("requeued") == 1 and res["judged"] == 1, str(res))
@@ -560,6 +580,7 @@ o2, n2 = pair(title="queue depth", d1="2026-06-02", d2="2026-06-10",
               old_desc=f"The queue depth is 10.{F}the queue depth is 10",
               new_desc=f"The queue depth is 50.{F}the queue depth is 50")
 rewrite_desc(n, VETO_NEW, FIXED_NEW)                                           # would re-queue
+renew_corrected_claim(o, n)
 _real_fields = cm._pair_fields
 
 
@@ -665,6 +686,7 @@ d = fresh()
 o, n = pair(old_desc=VETO_OLD, new_desc=VETO_NEW)
 cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))
 rewrite_desc(n, VETO_NEW, FIXED_NEW)
+renew_corrected_claim(o, n)
 SEEN.clear()
 plan = cm.adjudicate_contested(apply=False, has_llm=True, judge=judge(True))
 check("a dry run counts the re-queued pair in its plan and judges it, as apply would",
@@ -723,6 +745,7 @@ o, n = pair(old_desc=VETO_OLD, new_desc=VETO_NEW)
 cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))           # o disputed with n
 cm._set_contested(m.VAULT / "Decisions" / f"{o}.md", ["2026-06-20-k8p-decision-gone"])
 rewrite_desc(n, VETO_NEW, FIXED_NEW)                                           # the dispute re-queues
+renew_corrected_claim(o, n)
 res = cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(None))      # the judge is silent
 check("a re-queued dispute survives the stale-stamp cleanup of the same note (R1)",
       n in (fm(o).get("contested") or []) and res.get("requeued") == 1 and res.get("left") == 1,
@@ -734,6 +757,7 @@ o, n = pair(old_desc=VETO_OLD, new_desc=VETO_NEW)
 cm.adjudicate_contested(apply=True, has_llm=True, judge=judge(True))           # o disputed with n
 cm._set_contested(m.VAULT / "Decisions" / f"{o}.md", [n])                       # and contested again
 rewrite_desc(n, VETO_NEW, FIXED_NEW)
+renew_corrected_claim(o, n)
 SEEN.clear()
 res = cm.adjudicate_contested(apply=False, has_llm=True, judge=judge(False))
 check("a pair named by both stamps of one note is judged once (R2)",

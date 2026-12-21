@@ -121,16 +121,31 @@ check("a third statement is a '-3' sibling and the earlier note lists both", thi
 
 d = fresh()
 old = write(OLD_FACT, S1)
-new = write(f"Refined: the HTTP client timeout is 30 seconds on every route.{F}the HTTP client timeout is 30 seconds · every route", S2)
-check("rule 2 absorbs in place (same stem), the refined text served", new == old and "every route" in served(old))
-check("no contested stamp on an absorb", contested(old) is None)
+refined = f"Refined: the HTTP client timeout is 30 seconds on every route.{F}the HTTP client timeout is 30 seconds · every route"
+new = write(refined, S2)
+check("a changed payload sharing literals stays live beside its predecessor",
+      new == f"{old}-2" and served(old) == OLD_FACT and served(new) == refined)
+check("the old note records the unresolved sibling", contested(old) == [new])
+
+d = fresh()
+old = write(refined, S1)
+new = write(refined, S2)
+check("an exact refinement repeat absorbs in place (same stem)", new == old and served(old) == refined)
+check("no contested stamp on an exact absorb", contested(old) is None)
 
 d = fresh()
 old = write("Use redis for the cache.", S1, title="cache backend")
 new = write("Use redis for the cache. Confirmed again.", S2, title="cache backend")
-check("rule 2' absorbs the restatement in place", new == old)
+check("added prose stays as another active assertion even when it contains the predecessor",
+      new == f"{old}-2" and served(old) == "Use redis for the cache."
+      and served(new) == "Use redis for the cache. Confirmed again.")
+
+d = fresh()
+old = write("Use redis for the cache. Confirmed again.", S1, title="cache backend")
+new = write("Use redis for the cache. Confirmed again.", S2, title="cache backend")
+check("the exact restatement absorbs in place", new == old)
 fm = m._read_frontmatter_file(note(old))
-check("the restatement still counts as a recurrence (two sources)", set(fm.get("sources") or []) == {S1, S2})
+check("the exact repeat still counts as a recurrence (two sources)", set(fm.get("sources") or []) == {S1, S2})
 
 d = fresh()
 old = write(OLD_FACT, S1)
@@ -146,7 +161,8 @@ check("rule 4 keeps a lesson without literals apart from a fact note - even when
 d = fresh()
 old = write(OLD_FACT, S1)
 same = write(NEW_FACT, S1)
-check("the same session re-encountering its own note still refreshes in place (not a sibling)", same == old)
+check("an unproven same-session change keeps the earlier fact and a new sibling",
+      same == f"{old}-2" and served(old) == OLD_FACT and served(same) == NEW_FACT)
 
 # ── branch r: another day ─────────────────────────────────────────────────────────────────────
 print("\n- branch r (another day) -")
@@ -160,8 +176,15 @@ check("the new note does not claim to supersede anything", not m._read_frontmatt
 
 d = fresh()
 old = write(OLD_FACT, S1, date="2026-03-01")
-new = write(f"Now the HTTP client timeout is 30 seconds everywhere.{F}the HTTP client timeout is 30 seconds · everywhere", S2, date="2026-05-01")
-check("rule 2 on another day retires the earlier note by the slug, as before",
+refined = f"Now the HTTP client timeout is 30 seconds everywhere.{F}the HTTP client timeout is 30 seconds · everywhere"
+new = write(refined, S2, date="2026-05-01")
+check("a changed payload on another day keeps the previous note live",
+      note(old).exists() and served(new) == refined and not note(old, where="Superseded").exists())
+
+d = fresh()
+old = write(refined, S1, date="2026-03-01")
+new = write(refined, S2, date="2026-05-01")
+check("an exact repeat on another day retires the earlier note by the slug",
       note(old, where="Superseded").exists() and "superseded_via: slug" in note(old, where="Superseded").read_text(encoding="utf-8"))
 
 d = fresh()
@@ -217,8 +240,12 @@ m._facts_in = lambda desc: set()                                # rule 4 blind: 
 # unverified-value check once _facts_in is blinded (it shares the same dependency), confounding
 # THIS mutation - isolate rule 4's own protection with a fact that carries no value-shaped literal.
 old = write(f"Use redis for the cache.{F}use redis for the cache", S1, title="cache rule4 blind")
-new = write("Touched three files. Use redis for the cache.", S2, title="cache rule4 blind")
-check("rule 4 broken by hand is caught: the lesson would absorb the fact note by rule 2'", new == old)
+new_desc = "Touched three files. Use redis for the cache."
+check("rule 4 broken by hand makes the heuristic accept replacement by rule 2'",
+      m._same_replacement(note(old), "cache rule4 blind", new_desc) == (True, "restated"))
+new = write(new_desc, S2, title="cache rule4 blind")
+check("full payload admission still preserves the old fact if the heuristic misfires",
+      new == f"{old}-2" and note(old).exists())
 m._facts_in = _facts
 
 d = fresh()

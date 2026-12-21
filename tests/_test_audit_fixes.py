@@ -15,6 +15,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -450,16 +451,16 @@ print("# A3 - live recurrence carry-forward")
 d = sandbox()
 r1 = m.write_typed_note("Mistakes", {"title": "flaky test", "description": "race in the fixture"},
                         "proj", "2026-06-01", ["t"], "mistake")
-r2 = m.write_typed_note("Mistakes", {"title": "flaky test", "description": "race in the fixture again"},
+r2 = m.write_typed_note("Mistakes", {"title": "flaky test", "description": "race in the fixture"},
                         "proj", "2026-06-05", ["t"], "mistake")
 check("a re-statement supersedes the prior note", bool(r2) and r2 != r1)
 fm2 = m._read_frontmatter_file(d / "Mistakes" / f"{r2}.md")
 check("recurrence carried forward and incremented (1→2)", str(fm2.get("recurrence")) == "2")
-r3 = m.write_typed_note("Mistakes", {"title": "flaky test", "description": "race once more"},
-                        "proj", "2026-06-09", ["t"], "mistake")
-# K8: "race once more" does not contain the earlier statement, so it is a contested sibling - the
-# earlier note stays live and the recurrence grows when the sleep-time judge rules it the same lesson
-check("a re-statement in other words is a contested sibling until the judge rules (K8)",
+with patch.object(m, "EXPLICIT_RETIRE", "judge"):
+    r3 = m.write_typed_note("Mistakes", {"title": "audited flaky test remedy", "description": "race once more",
+                                         "supersedes": "flaky test"},
+                            "proj", "2026-06-09", ["t"], "mistake")
+check("a named explicit replacement stays contested until the judge rules",
       bool(r3) and (d / "Mistakes" / f"{r2}.md").exists()
       and m._read_frontmatter_file(d / "Mistakes" / f"{r2}.md").get("contested") == [r3])
 import consolidate_memory as cm   # noqa: E402
@@ -532,18 +533,26 @@ check("finite value still clamps to [0,1]",
 
 # ── A6: inverted-index clustering still groups near-duplicates ─────────
 print("# A6 - find_clusters (sub-quadratic) correctness")
+sandbox()
+desc = "cuda out of memory during the training loop"
+first = m.write_typed_note("Mistakes", {"title": "oom", "description": desc}, "proj", "2026-06-01", [], "mistake")
+second = m.typed_stem("2026-06-02", "proj", "mistake", "oom")
+mistakes = m.VAULT / "Mistakes"
+original = (mistakes / f"{first}.md").read_text(encoding="utf-8")
+(mistakes / f"{second}.md").write_text(original.replace("2026-06-01", "2026-06-02"), encoding="utf-8")
+other = m.write_typed_note("Mistakes", {"title": "plot", "description": "unrelated matplotlib plotting helper xyzzy"},
+                           "proj", "2026-06-03", [], "mistake")
 cache6 = {
-    "2026-06-01-proj-mistake-a": {"ntype": "mistake", "project": "proj", "title": "oom",
-        "desc": "cuda out of memory during the training loop", "vec": [1.0, 0.0], "recurrence": 1},
-    "2026-06-02-proj-mistake-b": {"ntype": "mistake", "project": "proj", "title": "oom2",
-        "desc": "cuda out of memory during the training loop", "vec": [1.0, 0.0], "recurrence": 1},
-    "2026-06-03-proj-mistake-c": {"ntype": "mistake", "project": "proj", "title": "plot",
-        "desc": "unrelated matplotlib plotting helper xyzzy", "vec": [0.0, 1.0], "recurrence": 1}}
+    first: {"ntype": "mistake", "project": "proj", "title": "oom",
+        "desc": desc, "vec": [1.0, 0.0], "recurrence": 1},
+    second: {"ntype": "mistake", "project": "proj", "title": "oom",
+        "desc": desc, "vec": [1.0, 0.0], "recurrence": 1},
+    other: {"ntype": "mistake", "project": "proj", "title": "plot",
+        "desc": "unrelated matplotlib plotting helper xyzzy", "vec": [0.0, 1.0], "recurrence": 1},
+}
 fl = [set(c) for c in cons.find_clusters(cache6)]
-check("near-duplicate pair clustered",
-      any({"2026-06-01-proj-mistake-a", "2026-06-02-proj-mistake-b"} <= c for c in fl))
-check("unrelated note excluded from clusters",
-      not any("2026-06-03-proj-mistake-c" in c for c in fl))
+check("source-backed exact pair clustered", any({first, second} <= c for c in fl))
+check("unrelated note excluded from clusters", not any(other in c for c in fl))
 # a near-dup merge must carry the cluster's MAX recurrence, not just the keeper's - else a
 # merged older dup that recurred more silently loses its count (W15 data-loss on consolidation)
 _cr = {"keep": {"recurrence": 1}, "dup": {"recurrence": 8}}
@@ -858,7 +867,7 @@ check("a genuine 3rd distinct session → recurrence 3", str(fm4.get("recurrence
 # anonymous (no provenance) keeps the legacy +1 so A3 stays intact
 da = sandbox()
 m.write_typed_note("Mistakes", {"title": "x", "description": "y"}, "p", "2026-06-01", ["t"], "mistake")
-ax = m.write_typed_note("Mistakes", {"title": "x", "description": "y2"}, "p", "2026-06-05", ["t"], "mistake")
+ax = m.write_typed_note("Mistakes", {"title": "x", "description": "y"}, "p", "2026-06-05", ["t"], "mistake")
 check("anonymous re-statement still increments (legacy A3 preserved)",
       str(m._read_frontmatter_file(da / "Mistakes" / f"{ax}.md").get("recurrence")) == "2")
 # explicit supersede/contradict (incl. the M-2 semantic path) carries recurrence forward -

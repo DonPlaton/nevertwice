@@ -29,11 +29,23 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import string
+import sys
 import tarfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Mapping, Sequence
+
+
+# File-loaded template instances share dependency keys, so their guard must also
+# be shared. Publish only a fully initialized anchor, never a half-made lock owner.
+_load_state = ModuleType("_nevertwice_v3_template_import_state")
+_load_state.lock = threading.RLock()
+_LOAD_LOCK = sys.modules.setdefault(_load_state.__name__, _load_state).lock
+del _load_state
 
 
 class TemplateError(ValueError):
@@ -188,6 +200,11 @@ def render(template: Template, values: Sequence[str] | Mapping[str, str]) -> str
 # -- the stands (the auditor's Q-48 rulings) --
 
 HERE = Path(__file__).resolve().parent
+# Preserve exact sibling-file loading without sharing dependencies across source trees.
+_CP_PATH = HERE / "corpus_pin_v3.py"
+_LOADERS_PATH = HERE / "loaders.py"
+_CP_MODULE_NAME = "v3_corpus_pin_for_templates_" + hashlib.sha256(os.fsencode(_CP_PATH)).hexdigest()
+_LOADERS_MODULE_NAME = "v3_loaders_for_templates_" + hashlib.sha256(os.fsencode(_LOADERS_PATH)).hexdigest()
 #: rev1 §8.1: every short-answer template ends with this instruction.
 SHORT_ANSWER = "Finish your reply with one line: SHORT ANSWER: <at most 15 words>"
 #: rev1 §8.1 / Q-48-2: LoCoMo's own cat-5 instruction - in the pinned gpt_utils.py it is the comment line 49; it must
@@ -321,14 +338,20 @@ LOCOMO_CAT2 = Source("locomo_answer_prompt", None, marker="Use DATE of CONVERSAT
 
 def _cp():
     import importlib.util  # noqa: PLC0415
-    import sys  # noqa: PLC0415
-    name = "v3_corpus_pin_for_templates"
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, HERE / "corpus_pin_v3.py")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[name] = mod
-        spec.loader.exec_module(mod)
-    return sys.modules[name]
+    name = _CP_MODULE_NAME
+    with _LOAD_LOCK:
+        mod = sys.modules.get(name)
+        if mod is None:
+            spec = importlib.util.spec_from_file_location(name, _CP_PATH)
+            mod = importlib.util.module_from_spec(spec)
+            try:
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if sys.modules.get(name) is mod:
+                    del sys.modules[name]
+                raise
+    return mod
 
 
 def _table(pin: str) -> dict:
@@ -484,15 +507,21 @@ def arm_template(key: str, *, pins_root: Path) -> Template:
 def _locomo_category(category) -> int | None:
     """B-CAT: the loader's own reading of a category (loaders.locomo_category) - "2" and 2 alike."""
     import importlib.util  # noqa: PLC0415
-    import sys  # noqa: PLC0415
-    name = "v3_loaders_for_templates"
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, HERE / "loaders.py")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[name] = mod
-        spec.loader.exec_module(mod)
+    name = _LOADERS_MODULE_NAME
+    with _LOAD_LOCK:
+        mod = sys.modules.get(name)
+        if mod is None:
+            spec = importlib.util.spec_from_file_location(name, _LOADERS_PATH)
+            mod = importlib.util.module_from_spec(spec)
+            try:
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if sys.modules.get(name) is mod:
+                    del sys.modules[name]
+                raise
     try:
-        return sys.modules[name].locomo_category(category)
+        return mod.locomo_category(category)
     except ValueError as e:
         raise TemplateError(f"S4: {e}") from None
 

@@ -93,6 +93,7 @@ class RetrievalHit(TypedDict, total=False):
     recurrence: int
     date: str
     score: float
+    low_confidence: bool
 
 
 class Intervention(TypedDict, total=False):

@@ -85,12 +85,45 @@ def _unpack(b: bytes) -> list:
         return []
 
 
-def _connect() -> sqlite3.Connection:
-    con = sqlite3.connect(db_path())
+def _packed_vector_present(blob) -> bool:
+    """Equivalent to ``bool(_unpack(blob))`` without creating a vector list."""
+    if _BINARY:
+        size = len(blob)
+        if size < 2:
+            return False
+        (dim,) = struct.unpack_from("<H", blob)
+        return dim > 0 and size - 2 >= (dim + 7) // 8
+    if not blob or _VEC_SIZE == 0:
+        return False
+    size = len(blob)
+    if isinstance(blob, bytes):
+        return size % _VEC_SIZE == 0
+    # The eager Struct decoder rejects non-buffers even for a partial value.
+    struct.unpack_from("0s", blob)
+    count = size // _VEC_SIZE
+    return count > 0 and memoryview(blob).nbytes == count * _VEC_SIZE
+
+
+def _connect(*, query_only: bool = False) -> sqlite3.Connection:
+    if query_only:
+        # No implicit create. SQLite retains its own WAL lifecycle, while SQL
+        # mutation is forbidden; this is not an OS-level read-only descriptor.
+        uri = db_path().resolve().as_uri() + "?mode=rw"
+        con = sqlite3.connect(uri, uri=True)
+        try:
+            con.execute("PRAGMA query_only=ON")
+            if con.execute("PRAGMA query_only").fetchone() != (1,):
+                raise sqlite3.OperationalError("query-only reader setup failed")
+        except BaseException:
+            con.close()
+            raise
+    else:
+        con = sqlite3.connect(db_path())
     # WAL lets lock-free retrieval read while the hook upserts under the vault
     # lock; busy_timeout absorbs the brief overlap instead of erroring.
     try:
-        con.execute("PRAGMA journal_mode=WAL")
+        if not query_only:
+            con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA busy_timeout=2000")
     except sqlite3.Error:
         pass
@@ -211,7 +244,36 @@ def build(verbose: bool = False) -> int:
     keeps the OLD complete index until COMMIT and never sees an empty/partial
     table mid-rebuild (which silently returned zero hits). A crash mid-build rolls
     back, leaving the previous index intact (critic round 3)."""
-    cache = m.load_embed_cache()
+    if m.holds_lock():
+        cache = m.load_embed_cache()
+        if not m._cache_generation_safe():
+            raise m.CacheWriteUnavailable("Search index rebuild refused: memory cache is incomplete.")
+        return _publish_build(cache, verbose)
+    for _ in range(3):
+        cache = m.load_embed_cache()
+        memo = m._EMBED_CACHE_MEMO
+        stamp = memo["sig"] if memo["data"] is cache else None
+        if not m.try_acquire_lock():
+            raise m.CacheReadUnavailable("Vault busy during SQLite rebuild. Retry shortly.")
+        try:
+            if (stamp is None or memo is not m._EMBED_CACHE_MEMO
+                    or memo["data"] is not cache or memo["sig"] != stamp):
+                # Backups and other unmemoized reads carry no published stamp.
+                # A failed local writer also invalidates the borrowed memo.
+                # Read the current source again while writers are excluded.
+                cache = m.load_embed_cache()
+            elif stamp != m._embed_cache_sig():
+                continue
+            if not m._cache_generation_safe():
+                raise m.CacheWriteUnavailable("Search index rebuild refused: memory cache is incomplete.")
+            return _publish_build(cache, verbose)
+        finally:
+            m.release_lock()
+    raise m.CacheReadUnavailable("Cache changed during SQLite rebuild. Retry shortly.")
+
+
+def _publish_build(cache: dict, verbose: bool) -> int:
+    """Replace the SQL projection while the caller holds the vault writer lease."""
     con = _connect()
     con.isolation_level = None       # manual transaction control for the atomic swap
     try:
@@ -334,24 +396,20 @@ def delete(stems) -> int:
         return 0
     con = _connect()
     try:
-        cur = con.cursor()
-        fts = _has_fts(con)
-        n = 0
-        for stem in stems:
-            try:
-                cur.execute("DELETE FROM notes WHERE stem = ?", (stem,))
-                n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-                if fts:
-                    cur.execute("DELETE FROM notes_fts WHERE stem = ?", (stem,))
-            except sqlite3.Error:
-                pass            # notes/fts absent on a graph-only index - only graph rows to prune
-            for tbl in ("note_entities", "note_relations", "note_etype"):   # F4: keep the graph in sync
-                try:
-                    cur.execute(f"DELETE FROM {tbl} WHERE stem = ?", (stem,))
-                except sqlite3.Error:
-                    pass            # graph tables absent on a pre-F4 index - nothing to prune
-        con.commit()
-        return n
+        with con:
+            # Absent tables are valid in graph-only and older indexes. Errors
+            # deleting from an existing table must roll back the whole operation.
+            tables = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            cur = con.cursor()
+            n = 0
+            for stem in stems:
+                for table in ("notes", "notes_fts", "note_entities", "note_relations", "note_etype"):
+                    if table in tables:
+                        cur.execute(f"DELETE FROM {table} WHERE stem = ?", (stem,))
+                        if table == "notes" and cur.rowcount > 0:
+                            n += cur.rowcount
+            return n
     finally:
         con.close()
 
@@ -563,24 +621,48 @@ def sql_related_by(entity: str, rel: str | None = None, project: str | None = No
 def _where(cross: bool, alias: str = "") -> str:
     """The project filter, optionally table-qualified (for the FTS JOIN)."""
     p = f"{alias}." if alias else ""
-    return (f"{p}project IS NOT NULL AND {p}project <> '' AND {p}project <> ?" if cross
-            else f"{p}project = ?")
+    scope = (f"{p}project IS NOT NULL AND {p}project <> '' AND {p}project <> ?" if cross
+             else f"{p}project = ?")
+    return scope + f" AND {p}stem NOT GLOB 'episode-src-*'"
+
+
+def read_packed_scope(project: str):
+    """Read metadata and raw project rows in one owned SQLite snapshot.
+
+    None means the database is absent; an existing empty scope retains its
+    metadata. Errors propagate so the caller can discard the entire snapshot.
+    The connection is closed before the caller can start embedding or ranking.
+    """
+    if not db_path().exists():
+        return None
+    con = _connect(query_only=True)
+    try:
+        con.execute("BEGIN")
+        metadata = dict(con.execute("SELECT key, value FROM meta"))
+        columns = ", ".join(_CAND_COLS)
+        rows = list(con.execute(f"SELECT {columns} FROM notes WHERE {_where(False)}",
+                                (project,)))
+        return metadata, rows
+    finally:
+        con.close()
+
+
+def _candidate_record(row, vector):
+    """Normalize one SQL projection without deciding its vector representation."""
+    stem, proj, nt, title, descr, prev, rec, resolved, conf, salience, _blob = row
+    record = {"vec": vector, "ntype": nt, "project": proj, "title": title,
+              "desc": descr or "", "prevention": prev or "",
+              "recurrence": rec or 1, "resolved": bool(resolved)}
+    if conf is not None:
+        record["confidence"] = conf
+    if salience:
+        record["salience"] = salience
+    return stem, record
 
 
 def _rows_to_cands(rows) -> list:
-    """Rows in `_CAND_COLS` order → [(stem, record)] shaped like embed-cache entries
-    so the retrieval ranker is identical to the JSON path."""
-    out = []
-    for (stem, proj, nt, title, descr, prev, rec, resolved, conf, salience, vec) in rows:
-        r = {"vec": _unpack(vec), "ntype": nt, "project": proj, "title": title,
-             "desc": descr or "", "prevention": prev or "",
-             "recurrence": rec or 1, "resolved": bool(resolved)}
-        if conf is not None:
-            r["confidence"] = conf
-        if salience:
-            r["salience"] = salience          # Brain F5: read back as the ranking nudge
-        out.append((stem, r))
-    return out
+    """Rows in `_CAND_COLS` order → ordinary embed-cache-shaped candidates."""
+    return [_candidate_record(row, _unpack(row[-1])) for row in rows]
 
 
 def candidate_count(project: str, cross: bool = False) -> int:
@@ -642,6 +724,28 @@ def _hit(row, score):
             "prevention": row[5]}
 
 
+def source_candidates(project: str, query: str, titles: tuple, limit: int) -> dict | None:
+    """Bound each source lane in the project before reading canonical excerpts."""
+    terms = " OR ".join(_safe_terms(query))
+    if not terms:
+        return {}
+    try:
+        con = _connect(query_only=True)
+        try:
+            con.execute("BEGIN")
+            if not _has_fts(con):
+                return None
+            sql = ("SELECT n.stem FROM notes_fts JOIN notes n ON n.stem=notes_fts.stem "
+                   "WHERE notes_fts MATCH ? AND n.project=? AND n.title=? "
+                   "AND n.stem GLOB 'episode-src-*' ORDER BY bm25(notes_fts), n.stem LIMIT ?")
+            return {title: [stem for (stem,) in con.execute(sql, (terms, project, title, limit))]
+                    for title in titles}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
 def search(query: str, project: str | None = None, k: int = 10):
     """Semantic (cosine over project-filtered BLOBs) with an FTS5 lexical
     fallback when the embedder is unavailable. Mirrors memory_search.search_core,
@@ -677,10 +781,10 @@ def search(query: str, project: str | None = None, k: int = 10):
         if qvec:
             try:
                 sql = ("SELECT stem, project, ntype, title, descr, prevention, "
-                       "recurrence, confidence, vec FROM notes")
+                       "recurrence, confidence, vec FROM notes WHERE stem NOT GLOB 'episode-src-*'")
                 params = ()
                 if project:
-                    sql += " WHERE project = ?"
+                    sql += " AND project = ?"
                     params = (project,)
                 sims = [(m.cosine(qvec, _unpack(r[8])), r) for r in con.execute(sql, params)]
                 amb = m._ambiguity(sorted((s for s, _ in sims), reverse=True))  # adaptive recurrence
@@ -707,7 +811,7 @@ def search(query: str, project: str | None = None, k: int = 10):
             sql = ("SELECT n.stem, n.project, n.ntype, n.title, n.descr, n.prevention, "
                    "n.recurrence, bm25(notes_fts) FROM notes_fts "
                    "JOIN notes n ON n.stem = notes_fts.stem "
-                   "WHERE notes_fts MATCH ?")
+                   "WHERE notes_fts MATCH ? AND n.stem NOT GLOB 'episode-src-*'")
             params = [terms]
             if project:
                 sql += " AND n.project = ?"
@@ -734,7 +838,14 @@ def _safe_terms(query: str):
 def main() -> int:
     args = sys.argv[1:]
     if args and args[0] == "build":
-        build(verbose=True)
+        try:
+            build(verbose=True)
+        except m.CacheWriteUnavailable:
+            print("[index] Memory cache is incomplete; preserve the files and inspect storage.", file=sys.stderr)
+            return 75
+        except m.CacheReadUnavailable:
+            print("[index] Memory cache temporarily unavailable. Retry shortly.", file=sys.stderr)
+            return 75
         return 0
     if not args:
         print('usage: index_sqlite.py build | index_sqlite.py "<query>" [project]',

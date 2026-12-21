@@ -91,11 +91,18 @@ def emit(budget, n_facts=12, title_len=90, receipt=True, project="proj"):
         cache = {}
         for i in range(n_facts):
             # long titles are what makes a single fact line overshoot a whole section
-            cache[f"2026-06-{i + 1:02d}-{project}-mistake-bug{i}"] = {
-                "vec": [0.1], "ntype": "mistake" if i % 2 else "pattern", "project": project,
+            ntype = "mistake" if i % 2 else "pattern"
+            stem = f"2026-06-{i + 1:02d}-{project}-{ntype}-bug{i}"
+            cache[stem] = {
+                "vec": [0.1], "ntype": ntype, "project": project,
                 "title": f"lesson {i} " + "x" * title_len,
                 "desc": "a recurring problem in the training pipeline " * 3,
                 "recurrence": 1}
+            folder = m.VAULT / m.TYPE_FOLDER[ntype]
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{stem}.md").write_text(
+                m.fm_block({"project": project, "type": ntype}) + "\n\n# " + cache[stem]["title"] +
+                "\n\n" + cache[stem]["desc"] + "\n", encoding="utf-8")
         m.save_embed_cache(cache)
         buf = io.StringIO()
         with ctx.redirect_stdout(buf):

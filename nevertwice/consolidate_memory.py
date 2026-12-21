@@ -46,6 +46,14 @@ try:                                      # never crash printing → / Cyrillic 
 except Exception:
     pass
 
+
+def _save_maintenance_cache(cache):
+    if m.save_embed_cache(cache) is False:
+        m._forget_memo()
+        raise m.CacheWriteUnavailable(
+            "Some memory changes were saved, but search index publication is incomplete; "
+            "preserve the memory files and inspect the storage before retrying.")
+
 # 0.86, calibrated on a live 4.2k-vector store (2026-08-18): random DISTINCT same-
 # project/type pairs top out at cosine 0.737, real same-lesson re-phrasings sit at
 # 0.78-0.90. The old 0.92 default was measured NEAR-INERT - it caught only near-verbatim
@@ -98,6 +106,86 @@ def _pair_fields(p: Path) -> tuple[dict, str, str]:
     fm, body = m._read_frontmatter(text)
     title, desc, _ = m._parse_note_body(body.split("\n"))
     return fm, (title or p.stem), (desc or "")
+
+
+def _note_payload_identity(p: Path) -> tuple | None:
+    """Read all substantive text; similarity or shared numbers cannot prove replacement."""
+    try:
+        fm, body = m._read_frontmatter(p.read_text(encoding="utf-8"))
+        if m._list_field(fm.get("replacement_candidates")):
+            return None  # an unresolved claim must keep its source identity
+        payload = m._writer_note_payload(body, fm)
+        # Legacy/manual notes have no fully recognized footer. Comparing their
+        # entire bodies can prove equality; parsing just their first line cannot.
+        if payload is None:
+            payload = body.strip("\n")
+        if not payload:
+            return None
+        return fm.get("project"), fm.get("type"), payload
+    except (OSError, UnicodeError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _same_note_payload(old_path: Path, new_path: Path) -> bool:
+    old = _note_payload_identity(old_path)
+    return old is not None and old == _note_payload_identity(new_path)
+
+
+def _deferred_replacement_authorized(old_path: Path, new_path: Path,
+                                     expected: str | None = None) -> bool:
+    """A pending claim authorizes only its exact target and both unchanged assertions."""
+    try:
+        new, body = m._read_frontmatter(new_path.read_text(encoding="utf-8"))
+        pins = new.get("replacement_payloads")
+        if not isinstance(pins, dict) or old_path.stem not in m._list_field(new.get("replacement_candidates")):
+            return False
+        binding = m._replacement_binding(old_path, new, body)
+        return (binding is not None and pins.get(old_path.stem) == binding
+                and (expected is None or expected == binding))
+    except (OSError, UnicodeError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _current_pair_payload(old_path: Path, new_path: Path) -> str | None:
+    try:
+        new, body = m._read_frontmatter(new_path.read_text(encoding="utf-8"))
+        return m._replacement_binding(old_path, new, body)
+    except (OSError, UnicodeError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _pending_replacement_pairs():
+    """Recover a durable forward claim if its best-effort reverse stamp was lost."""
+    for ntype, folder in m.TYPE_FOLDER.items():
+        base = m.VAULT / folder
+        for directory in (base, base / "Archive"):
+            for new_path in directory.glob("*.md"):
+                fm = m._read_frontmatter_file(new_path)
+                for stem in m._list_field(fm.get("replacement_candidates")):
+                    if not re.fullmatch(r"[^\s,;\[\]()/\\:]+", stem):
+                        continue
+                    old_path = _live_or_archived(base, stem)
+                    if old_path is None or old_path == new_path or not _deferred_replacement_authorized(old_path, new_path):
+                        continue
+                    old_fm = m._read_frontmatter_file(old_path)
+                    # A value-guard veto already parked this exact claim. It is
+                    # not a reverse-stamp failure and must not spend again.
+                    if new_path.stem in m._list_field(old_fm.get(m.DISPUTED_KEY)):
+                        continue
+                    yield ({"stem": stem, "path": str(old_path), "project": old_fm.get("project"),
+                            "ntype": ntype, "new_stems": [new_path.stem]}, old_path, new_path, new_path.stem)
+
+
+def _clear_deferred_replacement(new_path: Path, old_stem: str) -> None:
+    text = new_path.read_text(encoding="utf-8")
+    fm, _ = m._read_frontmatter(text)
+    candidates = m._list_field(fm.get("replacement_candidates"))
+    if old_stem in candidates:
+        fields = {"replacement_candidates": [s for s in candidates if s != old_stem]}
+        pins = fm.get("replacement_payloads")
+        if isinstance(pins, dict):
+            fields["replacement_payloads"] = {s: pin for s, pin in pins.items() if s in fields["replacement_candidates"]}
+        m.write_atomic(new_path, m._stamp_frontmatter(text, fields))
 
 
 #: What each dispute was about, on the earlier note: `{newer stem: "<hash old>:<hash new>"}`.
@@ -344,8 +432,16 @@ def _carry_into(new_path: Path, text: str, rec: int, sources: set[str],
     have_sup = m._list_field(fm.get("supersedes"))
     sup = have_sup + [s for s in supersedes if s not in have_sup]
     rec = max(m._coerce_recurrence(fm.get("recurrence")), int(rec), len(set(src)))
-    m.write_atomic(new_path, m._stamp_frontmatter(
-        text, {"recurrence": rec, "sources": src[-m.RECUR_SOURCES_CAP:], "supersedes": sup}))
+    fields = {"recurrence": rec, "sources": src[-m.RECUR_SOURCES_CAP:], "supersedes": sup}
+    pending = m._list_field(fm.get("replacement_candidates"))
+    if any(stem in sup for stem in pending):
+        # Consume authority in the same durable carry. The existing undo restores
+        # it if retirement fails normally; interruption preserves both sources.
+        fields["replacement_candidates"] = [stem for stem in pending if stem not in sup]
+        pins = fm.get("replacement_payloads")
+        if isinstance(pins, dict):
+            fields["replacement_payloads"] = {s: pin for s, pin in pins.items() if s in fields["replacement_candidates"]}
+    m.write_atomic(new_path, m._stamp_frontmatter(text, fields))
     return rec
 
 
@@ -419,11 +515,13 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
             except OSError as e:
                 print(f"      stale stamp cleanup failed for {old_path.name} ({e}) - left as is",
                       file=sys.stderr)
+    for c, old_path, new_path, ns in _pending_replacement_pairs():
+        _queue(c, old_path, new_path, ns)
     pairs.sort(key=lambda t: t[3])                     # date-prefixed stems: the OLDEST pair first
     stats = {"pairs": len(pairs), "budget": budget, "cap": cap, "judged": 0, "tokens_spent": 0,
              "estimated_calls": 0, "replaces": 0, "separate": 0, "vetoed": 0, "unanswered": 0,
              "errors": 0, "left": len(pairs), "prompt_tokens": 0, "eval_tokens": 0, "skipped": None,
-             "carry_kept": 0}
+             "carry_kept": 0, "payload_protected": 0}
     stats["requeued"], stats["baselined"] = len(requeued_pairs), baselined
     #: One vector cache for the whole run, written once at the end. `supersede_note` used to load
     #: it, pop one stem and write the whole file back for EVERY pair it retired - N full rewrites
@@ -454,7 +552,7 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
         if reason:
             stats["skipped"] = reason
         if own_cache and healed:
-            m.save_embed_cache(cache)      # what was healed is written even when nothing is judged
+            _save_maintenance_cache(cache)  # what was healed is written even when nothing is judged
         return stats
 
     if not pairs:
@@ -470,6 +568,14 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
     consecutive_none = 0
     try:
         for c, old_path, new_path, new_stem in pairs:
+            # Keep the pair contested, and therefore excluded from cosine dedup.
+            # Protected pairs spend no judge calls and cannot exhaust its cap.
+            payload_before = _current_pair_payload(old_path, new_path)
+            needs_authority = not _same_note_payload(old_path, new_path)
+            if (payload_before is None or (needs_authority
+                    and not _deferred_replacement_authorized(old_path, new_path, payload_before))):
+                stats["payload_protected"] += 1
+                continue
             if spent >= budget or (cap and stats["judged"] >= cap):
                 break                                      # the rest stays contested, served and visible
             if deadline is not None and time.monotonic() >= deadline:
@@ -515,6 +621,13 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
                 used = TOKENS_PER_PAIR_EST                 # the backend did not say: charge the measured mean
                 stats["estimated_calls"] += 1
             spent += used
+            if (_current_pair_payload(old_path, new_path) != payload_before
+                    or (needs_authority and not _deferred_replacement_authorized(
+                        old_path, new_path, payload_before))):
+                # An external editor need not honor the vault lock. A verdict
+                # about earlier text cannot mutate the newly edited assertions.
+                stats["payload_protected"] += 1
+                continue
             remaining = [s_ for s_ in m._contested_of(fm_old) if s_ != new_stem]
             veto = _replacement_guard(old_desc, new_desc) if verdict is True else ""
             try:
@@ -593,6 +706,8 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
                         if raised is not None and retired_ok:
                             _say(f"      retired {old_path.name}, and an error followed{why_not} - "
                                  "the retirement stands")
+                        if isinstance(raised, m.CacheWriteUnavailable):
+                            raise raised
                         if not retired_ok:
                             #: the pair is still contested on disk: an error, so `left` counts it -
                             #: "nothing left" over a pair still queued is #4 read the other way
@@ -623,6 +738,9 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
                     stats["separate"] += 1
                     print(f"      separate: {c['stem']} | {new_stem}")
                     if apply:
+                        # Consume rejected authority first. A crash leaves an
+                        # unresolved stamp, never permission to retry a rejected claim.
+                        _clear_deferred_replacement(new_path, old_path.stem)
                         _set_contested(old_path, remaining)
                 # verdict is None was already handled above (unanswered, uncounted, uncharged)
                 # and never reaches here.
@@ -635,14 +753,16 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
                 # run continues with the next pair and its later steps.
                 stats["errors"] += 1
                 print(f"      pair failed ({e}): {c['stem']} | {new_stem} - left as is", file=sys.stderr)
-    except BaseException:
+    except BaseException as exc:
         #: Anything but a kill passes through here - an exception, Ctrl+C. The notes this run
         #: retired are already in Superseded/, so their vectors leave the cache file now, whoever
         #: owns the cache: a caller that handed one in never reaches its own save when this raises.
         #: Before the cache was written once a run, each retirement wrote at once and this window
         #: was one pair; now it is the queue, so the write has to follow the queue out.
-        if (retired or healed) and cache is not None:
-            m.save_embed_cache(cache)
+        if (retired or healed) and cache is not None and not isinstance(exc, m.CacheWriteUnavailable):
+            if m.save_embed_cache(cache) is False:
+                m._forget_memo()
+                m.log("Consolidation could not publish search cache while handling an earlier error")
         raise
 
     # F10: a pair that errored still bumped its verdict's counter before the write that
@@ -654,7 +774,7 @@ def adjudicate_contested(apply: bool, has_llm: bool, cap: int | None = None,
     stats["prompt_tokens"] = m._LLM_STATS.get("prompt_tokens", 0) - p0
     stats["eval_tokens"] = m._LLM_STATS.get("eval_tokens", 0) - e0
     if own_cache and (retired or healed):
-        m.save_embed_cache(cache)                      # the run's one write (see own_cache above)
+        _save_maintenance_cache(cache)                 # the run's one write (see own_cache above)
     return stats
 
 
@@ -832,12 +952,14 @@ def _cluster_tokens(rec: dict) -> set:
 
 
 def find_clusters(cache: dict, exclude: set | None = None) -> list[list[str]]:
-    """Greedy near-duplicate clusters within the same (project, ntype). Cosine is
-    computed only between notes that share lexical tokens (found via a token→stems
-    inverted index), not across all M² pairs in a bucket (audit A6): near-duplicates
-    always share vocabulary, so the weekly scan that was quadratic (10k notes in one
-    bucket ≈ 87 min of Python cosine) becomes roughly linear and finds the same
-    clusters.
+    """Find source-identical merge candidates within the same (project, ntype).
+
+    Similarity and complete actual source equality must both admit a pair.
+    Missing source files fail closed. A lexical inverted index limits candidate
+    enumeration. In dense neighborhoods, cached source equality rejects different
+    assertions before expensive cosine/twin scoring. Sparse neighborhoods retain
+    similarity-first evaluation to avoid extra source reads. Dense postings can
+    still require quadratic enumeration; this is not a linear-time guarantee.
 
     `exclude` (F2, xhigh review): both members of every pair K8's write path is still keeping
     apart (`contested`) or the judge vetoed (`disputed`) are dropped from clustering entirely,
@@ -867,6 +989,14 @@ def find_clusters(cache: dict, exclude: set | None = None) -> list[list[str]]:
         groups.setdefault((rec.get("project"), rec.get("ntype")), []).append(stem)
 
     clusters = []
+    payloads: dict[str, tuple | None] = {}
+
+    def payload(stem: str) -> tuple | None:
+        if stem not in payloads:
+            folder = m.TYPE_FOLDER[cache[stem]["ntype"]]
+            payloads[stem] = _note_payload_identity(m.VAULT / folder / f"{stem}.md")
+        return payloads[stem]
+
     for stems in groups.values():
         # seed clustering from the highest-recurrence note, tie-broken by stem, so the merge
         # is deterministic run-to-run and the most-proven note anchors its cluster (audit)
@@ -886,8 +1016,14 @@ def find_clusters(cache: dict, exclude: set | None = None) -> list[list[str]]:
                     if b != a and b not in used:
                         shared[b] = shared.get(b, 0) + 1
             cluster = [a]
+            # Reading Markdown costs more than a few rejected vector comparisons.
+            # Use source-first admission only when its per-note cost is shared
+            # across enough candidates. The final merge predicate is unchanged.
+            source_first = len(shared) >= 8
             for b, ov in shared.items():
                 if ov < MIN_SHARED:
+                    continue
+                if source_first and (payload(a) is None or payload(a) != payload(b)):
                     continue
                 sim = m.cosine(cache[a].get("vec") or [], cache[b].get("vec") or [])
                 merge = sim >= SIM_THRESHOLD
@@ -899,7 +1035,9 @@ def find_clusters(cache: dict, exclude: set | None = None) -> list[list[str]]:
                         rb.get("title", ""), rb.get("desc", ""),
                         _note_entities(b, rb))
                     merge = p_twin >= m.WRITE_DEDUP_TWIN_P
-                if merge:
+                # Old stores may have no contested stamps. Protect their full
+                # source text here as well, before any destructive merge.
+                if merge and payload(a) is not None and payload(a) == payload(b):
                     cluster.append(b)
                     used.add(b)
             if len(cluster) > 1:
@@ -1197,7 +1335,11 @@ def main():
               file=sys.stderr)
         sys.exit(2)
     try:
-        _run_consolidation(apply, mode, has_llm)
+        try:
+            _run_consolidation(apply, mode, has_llm)
+        except m.CacheWriteUnavailable as exc:
+            print(f"[consolidate] {exc}", file=sys.stderr)
+            sys.exit(3)
     finally:
         if apply:
             m.release_lock()
@@ -1207,6 +1349,8 @@ def _run_consolidation(apply, mode, has_llm):
     # 1) load the embedding index (kept fresh by the hook; run embed_index.py
     #    first if you bulk-edited notes)
     cache = m.load_embed_cache()
+    if apply and not m._cache_generation_safe():
+        raise m.CacheWriteUnavailable("Search cache is incomplete; preserve memory files and inspect storage.")
     if not cache:
         # First install / freshly cloned vault: no vectors yet, so the cosine dedup has
         # nothing to do - but the GPU-free aging/archival/compaction below still should,
@@ -1243,7 +1387,7 @@ def _run_consolidation(apply, mode, has_llm):
                 r["vec"] = vec
                 upgraded += 1
         if upgraded:
-            m.save_embed_cache(cache)
+            _save_maintenance_cache(cache)
             print(f"[consolidate] embedded {upgraded} text-only note(s) (index self-heal)")
 
     # 2) K8 layer 3: the contested same-slug pairs the write path kept apart go to the judge here -
@@ -1268,12 +1412,12 @@ def _run_consolidation(apply, mode, has_llm):
                     if adj.get(k))
           + (f" ({adj['skipped']})" if adj.get("skipped") else "") + f" [{mode}]")
     if apply and (drained or adj["replaces"] or adj.get("healed")):
-        m.save_embed_cache(cache)                    # one write for the drain and the judging
+        _save_maintenance_cache(cache)               # one write for the drain and the judging
 
     # 2c) A5 (Q5): promote de-identified principles that recur across >=2 projects into the
     #     `universal` pool A4's cross-project recall reads. Its own switch
     #     (NEVERTWICE_PRINCIPLE_PROMOTE) so a store that has not opted in sees no behaviour
-    #     change; best-effort so a failure here never aborts the rest of consolidation.
+    #     change; ordinary failures remain best-effort, but incomplete writes must stop the run.
     if _principles is not None and _principles.PRINCIPLE_PROMOTE_ENABLED:
         try:
             promo = _principles.promote(apply=apply)
@@ -1281,7 +1425,9 @@ def _run_consolidation(apply, mode, has_llm):
                   f"{promo['clusters']} cluster(s) - promoted {promo['promoted']}, "
                   f"refreshed {promo['refreshed']}, refused {promo['refused']}, "
                   f"retired {promo['retired']} [{mode}]")
-        except Exception as e:                        # noqa: BLE001 - never abort the rest of the run
+        except m.CacheWriteUnavailable:
+            raise
+        except Exception as e:                        # noqa: BLE001 - other failures stay best-effort
             print(f"[consolidate] principle promotion skipped: {type(e).__name__}: {e}",
                   file=sys.stderr)
 
@@ -1301,6 +1447,21 @@ def _run_consolidation(apply, mode, has_llm):
           f"(sim>={SIM_THRESHOLD})")
     merged = 0
     for cluster in clusters:
+        if apply:
+            # A direct editor may have changed a source after candidate discovery.
+            # Recheck the entire cluster before transferring metadata or archiving.
+            # The vault lock coordinates engine writers, not arbitrary editors;
+            # this check does not make later filesystem operations atomic.
+            identities = [
+                _note_payload_identity(
+                    m.VAULT / m.TYPE_FOLDER[cache[stem]["ntype"]] / f"{stem}.md")
+                for stem in cluster
+            ]
+            if (identities[0] is None
+                    or any(identity != identities[0] for identity in identities[1:])):
+                print(f"      cluster {cluster[0]} source identity changed or unavailable - "
+                      "cluster skipped", file=sys.stderr)
+                continue
         cluster.sort(key=date_of, reverse=True)
         keep, dups = cluster[0], cluster[1:]
         rec = cache[keep]
@@ -1390,7 +1551,7 @@ def _run_consolidation(apply, mode, has_llm):
                     cache.pop(src.stem, None)
                     merged += 1
     if apply and (merged or clusters):
-        m.save_embed_cache(cache)
+        _save_maintenance_cache(cache)
 
     # 4) per-project cap (P2): bound live notes per project so none grows unbounded
     #     (opt-in; archives lowest-salience excess). The scale-index rebuild below
@@ -1399,7 +1560,7 @@ def _run_consolidation(apply, mode, has_llm):
     if capped:
         print(f"[consolidate] per-project cap: {capped} low-salience note(s) archived")
         if apply:
-            m.save_embed_cache(cache)
+            _save_maintenance_cache(cache)
 
     # 5) compaction + aging. This is the designated heavy/non-interactive window,
     #    so LLM context summaries are allowed here (unlike the live hook path,

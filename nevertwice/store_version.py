@@ -410,14 +410,24 @@ def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = Fal
     nothing but suggesting it was load-bearing.
     """
     vault = Path(vault)
+    vault_label = str(vault)
+    if not dry_run:
+        vault = vault.resolve()
+
+    if not dry_run and vault != Path(m.VAULT).resolve():
+        return {"ok": False, "dry_run": False, "vault": vault_label,
+                "removed": [], "rebuilt": [], "digest": {},
+                "preserved": [n for n in PRESERVED if (vault / n).exists()],
+                "detail": "refusing rebuild: target differs from the configured engine; "
+                          "use nevertwice-store --vault PATH --rebuild --apply"}
 
     #: `--include-embeddings` used to delete the vector caches and then rebuild `Index.md` and
     #: `.index.sqlite`, neither of which holds a vector. Nothing re-embedded, and the call
     #: returned `ok: True` with the store's whole embedding space gone - on a machine that may
     #: have no embedder to make it again, which is the loss the EXPENSIVE comment above exists to
-    #: prevent. The flag now refuses rather than destroys, and rebuilds what it removed.
+    #: prevent. The flag now refuses without a model and retains the old generation as rebuild input.
     if include_embeddings and not m.embedder_available():
-        return {"ok": False, "dry_run": bool(dry_run), "vault": str(vault), "removed": [],
+        return {"ok": False, "dry_run": bool(dry_run), "vault": vault_label, "removed": [],
                 "rebuilt": [], "preserved": [n for n in PRESERVED if (vault / n).exists()],
                 "skipped": {"artifacts": [n for n in EXPENSIVE if (vault / n).exists()],
                             "why": "no embedder is reachable"},
@@ -425,7 +435,9 @@ def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = Fal
                           "vector caches would be deleted and could not be rebuilt. Start the "
                           "embedder, or drop the flag and keep them."}
 
-    targets = list(REBUILDABLE) + (list(EXPENSIVE) if include_embeddings else [])
+    # The embedding worker reads the effective old cache (including its journal),
+    # exports legacy evidence and stages its replacement. Never unlink that input.
+    targets = list(REBUILDABLE)
     present = [name for name in targets if (vault / name).exists()]
 
     skipped = None
@@ -437,51 +449,69 @@ def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = Fal
                            "Pass --include-embeddings deliberately.")}
 
     if dry_run:
-        return {"ok": True, "dry_run": True, "vault": str(vault),
+        return {"ok": True, "dry_run": True, "vault": vault_label,
                 "would_remove": present, "would_rebuild": list(REBUILDABLE),
                 "preserved": [n for n in PRESERVED if (vault / n).exists()],
                 "skipped": skipped,
                 "detail": f"{len(present)} derived artifact(s) would be rebuilt; the notes "
                           f"are never touched"}
 
-    for name in targets:
-        path = vault / name
-        if path.exists():
-            path.unlink()
+    _ix = m._sibling("index_sqlite")
+    try:
+        _emb = m._sibling("embed_index") if include_embeddings else None
+    except Exception as exc:                 # noqa: BLE001 - preserve the CLI failure report
+        return {"ok": False, "dry_run": False, "vault": vault_label,
+                "removed": [], "rebuilt": [f"embeddings FAILED: {type(exc).__name__}"],
+                "preserved": [n for n in PRESERVED if (vault / n).exists()],
+                "skipped": skipped, "digest": {},
+                "detail": "embedding worker could not be loaded"}
+    if _ix.m is not m or (_emb is not None and _emb.m is not m):
+        return {"ok": False, "dry_run": False, "vault": vault_label,
+                "removed": [], "rebuilt": [], "skipped": skipped,
+                "preserved": [n for n in PRESERVED if (vault / n).exists()], "digest": {},
+                "detail": "refusing rebuild: workers do not share the configured engine"}
+    if not m.acquire_lock(timeout_s=120):
+        return {"ok": False, "dry_run": False, "vault": vault_label,
+                "removed": [], "rebuilt": [], "skipped": skipped,
+                "preserved": [n for n in PRESERVED if (vault / n).exists()], "digest": {},
+                "detail": "refusing rebuild: vault lock busy; another writer is active"}
+    try:
+        rebuilt = []
+        if include_embeddings:
+            try:
+                _emb._run_embed(True)
+                rebuilt.append("embeddings")
+            except Exception as exc:         # noqa: BLE001 - retain the existing error report
+                return {"ok": False, "dry_run": False, "vault": vault_label,
+                        "removed": [], "rebuilt": [f"embeddings FAILED: {type(exc).__name__}"],
+                        "preserved": [n for n in PRESERVED if (vault / n).exists()],
+                        "skipped": skipped, "digest": digest(vault),
+                        "detail": "embedding rebuild failed"}
 
-    rebuilt = []
-    import index_sqlite as _ix
-    try:
-        m.rebuild_index()
-        rebuilt.append("lexical index")
-    except Exception as exc:                 # noqa: BLE001 - report, never abort the rest
-        rebuilt.append(f"lexical index FAILED: {type(exc).__name__}")
-    try:
-        _ix.build()
-        rebuilt.append(".index.sqlite")
-    except Exception as exc:                 # noqa: BLE001
-        rebuilt.append(f".index.sqlite FAILED: {type(exc).__name__}")
-    if include_embeddings:
-        # Under the vault lock, like `embed_index.main` and `consolidate_memory --apply`: all
-        # three do a read-modify-write of the same `.embeddings_cache.json`.
+        removed = []
+        for name in targets:
+            path = vault / name
+            if path.exists():
+                path.unlink()
+                removed.append(name)
         try:
-            import embed_index as _emb
-            if not m.acquire_lock(timeout_s=120):
-                rebuilt.append("embeddings FAILED: vault lock busy")
-            else:
-                try:
-                    _emb._run_embed(True)
-                    rebuilt.append("embeddings")
-                finally:
-                    m.release_lock()
+            m.rebuild_index()
+            rebuilt.append("lexical index")
         except Exception as exc:             # noqa: BLE001 - report, never abort the rest
-            rebuilt.append(f"embeddings FAILED: {type(exc).__name__}")
+            rebuilt.append(f"lexical index FAILED: {type(exc).__name__}")
+        try:
+            _ix.build()
+            rebuilt.append(".index.sqlite")
+        except Exception as exc:             # noqa: BLE001
+            rebuilt.append(f".index.sqlite FAILED: {type(exc).__name__}")
 
-    return {"ok": not any("FAILED" in r for r in rebuilt), "dry_run": False,
-            "vault": str(vault), "removed": present, "rebuilt": rebuilt,
-            "preserved": [n for n in PRESERVED if (vault / n).exists()],
-            "skipped": skipped, "digest": digest(vault),
-            "detail": f"rebuilt {len(rebuilt)} artifact(s) from the notes"}
+        return {"ok": not any("FAILED" in r for r in rebuilt), "dry_run": False,
+                "vault": vault_label, "removed": removed, "rebuilt": rebuilt,
+                "preserved": [n for n in PRESERVED if (vault / n).exists()],
+                "skipped": skipped, "digest": digest(vault),
+                "detail": f"rebuilt {len(rebuilt)} artifact(s) from the notes"}
+    finally:
+        m.release_lock()
 
 
 def _vacuum(db: Path) -> None:
@@ -542,7 +572,7 @@ def content_digest(db: Path) -> str | None:
     db = Path(db)
     if not db.is_file():
         return None
-    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         tables = sorted(r[0] for r in con.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'notes_fts%'"))
@@ -591,8 +621,18 @@ def main() -> int:
     elif args.migrate:
         result = migrate(vault, dry_run=not args.apply)
     elif args.rebuild:
-        result = rebuild(vault, dry_run=not args.apply,
-                         include_embeddings=args.include_embeddings)
+        previous_vault = m.VAULT
+        target = vault.resolve() if args.apply else vault
+        rebind = args.apply and target != Path(previous_vault)
+        try:
+            if rebind:
+                m._rebase_vault(target)
+            result = rebuild(target, dry_run=not args.apply,
+                             include_embeddings=args.include_embeddings)
+            result["vault"] = str(vault)
+        finally:
+            if rebind:
+                m._rebase_vault(previous_vault)
     else:
         result = plan(vault)
 

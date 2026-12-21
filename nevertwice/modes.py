@@ -10,8 +10,8 @@ project gate reads every one of them as offtopic.
 
 Two modes, resolved here and nowhere else:
 
-* **code** - today's behaviour, byte for byte: the extraction prompt is unchanged and the
-  project relevance gate keeps its meaning. A coding install never pays for the personal path.
+* **code** - the coding extraction prompt is unchanged and the project relevance gate keeps
+  its meaning. An explicit code setting never pays for the personal path.
 * **all** - the same pipeline, plus a compact rubric appended to the extraction prompt that
   tells the model personal, biographical, conversational and technical facts are all relevant,
   and that they belong in the existing `decisions` / `patterns` lists with their speaker, exact
@@ -19,7 +19,9 @@ Two modes, resolved here and nowhere else:
 
 `auto` reads the transcript itself: a session that contains code markers (`def `, `import `,
 `.py`, `git `, a fenced block, the engine's own `Working directory:` header) is a coding
-session; everything else is treated as all-domain dialogue. `NEVERTWICE_EXTRACT_MODE` overrides
+session; everything else is treated as all-domain dialogue. The engine passes the dialogue
+body, excluding its own generated working-directory/prompt frame, for both raw and file
+ingestion. `NEVERTWICE_EXTRACT_MODE` overrides
 either way, so an operator who knows their store is personal or is working does not depend on a
 regex.
 
@@ -39,8 +41,9 @@ VALID_MODES = ("code", "all", "auto")
 
 #: What makes a transcript a CODING session when the mode is `auto`. Each arm is a shape the
 #: extractor's own coding prompt is written for: a function or class definition, an import, a
-#: source filename, a git command, a fenced block, or the `Working directory:` header the hook
-#: itself prepends to every transcript it reads. The extension list is deliberately the source
+#: source filename, a git command, a fenced block, or a working-directory line present in
+#: the dialogue itself. The engine's generated prompt frame is excluded by the caller.
+#: The extension list is deliberately the source
 #: files a coding session names, not every extension: `.md`, `.txt` and `.log` appear in prose
 #: about notes and logs and would classify a conversation as code.
 CODE_MARKERS_RE = re.compile(
@@ -55,16 +58,17 @@ CODE_MARKERS_RE = re.compile(
 #: existing output fields (`decisions`, `patterns`, `facts`, `supersedes`) rather than inventing
 #: new ones, because a schema change would fork the writer and every reader with it.
 ALL_MODE_RUBRIC = (
-    "\nMODE: ALL-DOMAIN MEMORY (personal, biographical, conversational & technical):\n"
-    "- Always set \"project_relevant\": true if the session contains ANY user facts, biographical "
-    "details, events, dates, quantities, numbers, preferences, plans, or state updates.\n"
-    "- Map durable facts, events, dates, quantities, and state updates into \"decisions\" "
-    "(habits, routines, preferences, multi-item lists into \"patterns\").\n"
-    "- Descriptions: speaker/subject, exact numbers/quantities, exact dates, explicit relationship "
-    "status (e.g. single, married) or origin/home country when mentioned or implied; copy key literals into \"facts\".\n"
-    "- Epistemic modality: tag confirmed user/speaker facts [Confirmed fact]; tag assistant "
-    "explanations, estimates, or hypothetical options [Hypothetical / Assistant suggestion] so both stay recallable.\n"
-    "- When a user updates a count or state, set \"supersedes\" to the earlier note's title.\n"
+    "\nMODE: ALL-DOMAIN (personal, conversational, technical):\n"
+    "- project_relevant: true for facts/events/dates/quantities/preferences/plans/state updates. "
+    "Use decisions; habits/lists -> patterns.\n"
+    "- Keep who said what about whom; separate statement date from event date. Preserve negation, "
+    "tentative plans, historical scope and uncertainty. Never infer origin, relationship status or unknown dates.\n"
+    "- [Confirmed fact] only for explicit speaker assertions; assistant speech/estimates -> "
+    "[Hypothetical / Assistant suggestion]. Reports are attributed claims, not independent verification.\n"
+    "- supersedes/contradicts: exact prior title only for explicit correction/update of the same "
+    "speaker, subject and state/event. Different people/events or unclear links stay separate.\n"
+    "- Copy item-supported verbatim facts; keep unique literals. Omit empty optional item fields; "
+    "concise descriptions, no repeated prose.\n"
 )
 
 

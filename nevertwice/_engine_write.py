@@ -16,6 +16,9 @@
 # load-bearing: module-level code below runs after every earlier part and before every later
 # one. `tests/_engine_source.py` reconstructs the whole body from these files.
 #<<<ENGINE-PART-BODY>>>
+# Q25: the historical K8 heuristics below remain corroboration evidence. Destructive
+# writer admission now supplies the complete payload and requires exact preservation
+# or explicit replacement authority. Maintenance independently enforces this boundary.
 #: K8 - the same slug from ANOTHER session is a sibling unless the replacement is proven (ledger K8,
 #: 2026-09-16). The slug is a title the extractor composes - a topic, not a fact's identity - and two
 #: facts on one topic share it. Until K8 the same-day collision was absorbed in place (the earlier
@@ -44,7 +47,7 @@ DISPUTED_KEY = "disputed"
 #: rather than an on-disk edit, and so the next field added here has one place to add it.
 _ABSORB_CARRY_FIELDS = ("status", "resolved_by", "resolves", "relations", "salience",
                        "supersedes", "valid_to", "confidence", "principle",
-                       CONTESTED_KEY, DISPUTED_KEY)
+                       CONTESTED_KEY, DISPUTED_KEY, SIBLING_KEY)
 #: How an item's explicit `supersedes` / `contradicts` naming ANOTHER title is acted on. `write` (the
 #: default, rule 1 of ledger K8 as written: the extractor's own statement replaces on the spot, the
 #: M-2 path since 2026-08). `judge`: the named note is stamped contested and the sleep-time judge
@@ -72,8 +75,13 @@ def _norm_statement(desc: str) -> str:
 
 
 def _same_replacement(old_path: Path, title: str, desc: str,
-                      supersedes_title: str = "", contradicts_title: str = "") -> tuple[bool, str]:
-    """K8 layer 1: may the item about to be written under `title` REPLACE the same-slug note at
+                      supersedes_title: str = "", contradicts_title: str = "", *,
+                      prevention: str | None = None, project: str | None = None,
+                      ntype: str | None = None) -> tuple[bool, str]:
+    """With `prevention` supplied, require the full writer payload or explicit authority.
+
+    Without that keyword, retain the legacy K8 heuristic for W7 corroboration only:
+    may the item about to be written under `title` represent the same-slug note at
     `old_path` - absorb it in place on the same day, retire it on another? `(True, rule)` with rule
     `explicit` (the item's supersedes/contradicts names this title), `literals` (both sides carry
     literals, the new block carries every old one AND at least one of them names a value, and the
@@ -98,14 +106,22 @@ def _same_replacement(old_path: Path, title: str, desc: str,
     VERBATIM in the new block, a stronger guarantee than the judge's own verdict ever has, so the
     guard's weaker "does the new PROSE also restate it" check would reject a legitimate refinement
     whose new prose adds a detail without repeating the unchanged value."""
+    # Writer calls supply the complete payload. The legacy heuristic below remains
+    # evidence for W7 corroboration, not authority to remove independent text.
     try:
-        _, d_old, _ = _parse_note_body(old_path.read_text(encoding="utf-8", errors="replace").split("\n"))
+        text = old_path.read_text(encoding="utf-8")
+        _, d_old, _ = _parse_note_body(text.split("\n"))
     except Exception:                                    # noqa: BLE001 - keep what cannot be read
         return False, "unreadable"
     slug = slugify(title)
     for other in (supersedes_title, contradicts_title):
         if other and slugify(other) == slug:
             return True, "explicit"                      # rule 1: the extractor itself names the replacement
+    if prevention is not None:
+        fm, body = _read_frontmatter(text)
+        same = (fm.get("project") == project and fm.get("type") == ntype
+                and _same_session_payload_matches(body, fm, title, desc, prevention, project, ntype))
+        return (True, "identical_payload") if same else (False, "changed_payload")
     old_f, new_f = _facts_in(d_old or ""), _facts_in(desc or "")
     if old_f and not new_f:
         return False, "no_literals_in_new"               # rule 4: a lesson never absorbs a note with facts
@@ -399,8 +415,10 @@ EARLIER_MAX_CHARS = env_int("NEVERTWICE_EARLIER_MAX_CHARS", 100)
 _SIB_SUFFIX_RE = _lazy_re(r"-[2-9]$")
 
 
-def _sibling_key(stem: str):
-    """The read-time grouping key `pair_siblings` folds hits by (F7, xhigh review): the STEM's own
+def _sibling_info(stem: str):
+    """Return the grouping key and type of an observed exact live/Archive file.
+
+    The read-time grouping key `pair_siblings` folds hits by (F7, xhigh review): the STEM's own
     `sibling_of` stamp names the base it was minted beside; a pre-stamp legacy note falls back to
     the name pattern only when a same-day base of the exact stripped slug actually exists. A slug
     that merely ends in a digit ('python-3') is its own family otherwise - see `_slug_family`,
@@ -408,25 +426,32 @@ def _sibling_key(stem: str):
     derived from `ntype` instead)."""
     parsed = parse_typed_stem(stem or "")
     if not parsed:
-        return None
+        return None, None
     folder = TYPE_FOLDER.get(parsed["ntype"])
+    live_type = None
     if folder:
         for sub in (VAULT / folder, VAULT / folder / "Archive"):
             fp = sub / f"{stem}.md"
             if fp.exists():
+                live_type = parsed["ntype"]
                 stamped = _read_frontmatter_file(fp).get(SIBLING_KEY)
                 if stamped:
                     base_parsed = parse_typed_stem(str(stamped))
                     if base_parsed:
-                        return base_parsed["project"], base_parsed["ntype"], base_parsed["slug"]
+                        return (base_parsed["project"], base_parsed["ntype"], base_parsed["slug"]), live_type
                 break
     stripped = _SIB_SUFFIX_RE.sub("", parsed["slug"])
     if stripped != parsed["slug"] and folder:
         base_stem = f"{parsed['date']}-{parsed['project']}-{parsed['ntype']}-{stripped}"
         for sub in (VAULT / folder, VAULT / folder / "Archive"):
             if (sub / f"{base_stem}.md").exists():
-                return parsed["project"], parsed["ntype"], stripped
-    return parsed["project"], parsed["ntype"], parsed["slug"]
+                return (parsed["project"], parsed["ntype"], stripped), live_type
+    return (parsed["project"], parsed["ntype"], parsed["slug"]), live_type
+
+
+def _sibling_key(stem: str):
+    """Return the existing read-time family key without applying a liveness policy."""
+    return _sibling_info(stem)[0]
 
 
 def _earlier_text(stem: str, ntype: str, max_chars: int | None = None) -> str:
@@ -461,16 +486,31 @@ def _earlier_text(stem: str, ntype: str, max_chars: int | None = None) -> str:
     return text if len(text) <= cap else text[:max(0, cap - 1)].rstrip() + "…"
 
 
-def pair_siblings(hits: list[dict], attach: bool = False) -> list[dict]:
+def pair_siblings(hits: list[dict], attach: bool = False, *, live_only: bool = False) -> list[dict]:
     """Fold same-slug live siblings among ranked hits into their newest note (K8 layer 2). The
     lead keeps the group's best rank and gains `earlier: [stems]` (newest first); with `attach`
     the compact earlier text is also appended to its `description` (the API result shape - the
-    hook renders `earlier` itself in `_fact_line`). Hits without a typed stem pass through."""
+    hook renders `earlier` itself in `_fact_line`). Hits without a typed stem pass through.
+    `live_only` filters retired index rows before grouping, reusing the exact-file
+    observation needed for the key. Default API snapshot behavior is unchanged."""
     groups: dict = {}
+    live_hits = []
     for i, h in enumerate(hits):
-        key = _sibling_key(h.get("stem", ""))
+        if live_only:
+            key, live_type = _sibling_info(h.get("stem", ""))
+            # A stamp target or parsed type cannot certify a differently tagged
+            # record. Unknown types and missing files keep the canonical fallback.
+            if live_type is None or live_type != h.get("ntype", ""):
+                if not _live_note_exists(h.get("stem", ""), h.get("ntype", "")):
+                    continue
+            i = len(live_hits)
+            live_hits.append(h)
+        else:
+            key = _sibling_key(h.get("stem", ""))
         if key:
             groups.setdefault(key, []).append(i)
+    if live_only:
+        hits = live_hits
     if not attach and not any(len(v) > 1 for v in groups.values()):
         # `not attach`: with nothing to fold there is nothing to do and the list is handed
         # back untouched - but the `attach` pass also serves each hit through `_served_text`,
@@ -668,6 +708,160 @@ def _cut_word_boundary(text: str, limit: int, *, require_boundary: bool = False)
     return "" if require_boundary else head.rstrip()
 
 
+def _twin_retirement_lossless(old: Path, title: str, desc: str, prevention: str, tags: list, *,
+                              project: str | None = None, ntype: str | None = None) -> bool:
+    """Conservatively accept only a text-identical candidate with known metadata."""
+    try:
+        text = old.read_text(encoding="utf-8", errors="replace")
+        if not text.startswith("---\n") or "\n---" not in text[3:]:
+            return False
+        header = text[4:text.find("\n---", 3)]
+        keys = []
+        for line in header.split("\n"):
+            match = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*):\s*(\S.*)", line)
+            if not match or match[1] in keys:
+                return False
+            keys.append(match[1])
+        fm, body = _read_frontmatter(text)
+        if project is not None or ntype is not None:
+            parsed = parse_typed_stem(old.stem)
+            if (not parsed or fm.get("project") != project or fm.get("type") != ntype
+                    or parsed.get("project") != project or parsed.get("ntype") != ntype):
+                return False
+        old_title, old_desc, old_prevention = _parse_note_body(body.split("\n"))
+        allowed = {"date", "project", "type", "tags", "valid_from", "session", "sources", "recurrence"}
+        if any(key not in allowed for key in fm):
+            return False
+        for field in ("date", "valid_from"):
+            if field in fm:
+                value = fm[field]
+                if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                    return False
+                try:
+                    datetime.strptime(value, "%Y-%m-%d")
+                except ValueError:
+                    return False
+        if "session" in fm and (not isinstance(fm["session"], str) or not fm["session"].strip()):
+            return False
+        if "sources" in fm:
+            sources = fm["sources"]
+            if (not isinstance(sources, list) or len(sources) >= RECUR_SOURCES_CAP
+                    or any(not isinstance(s, str) or not s.strip() for s in sources)):
+                return False
+        if "recurrence" in fm:
+            recurrence = fm["recurrence"]
+            if not isinstance(recurrence, str) or not recurrence.isdecimal() or not (1 <= int(recurrence) <= RECUR_COUNT_CAP):
+                return False
+        if any(line.strip().startswith(("[Prior ", "## ")) for line in body.split("\n")):
+            return False
+        old_tags = fm.get("tags") or []
+        if not isinstance(old_tags, list):
+            return False
+        known_lines = {old_desc, f"**Prevention:** {old_prevention}", f"**Как избежать:** {old_prevention}"}
+        if fm.get("project"):
+            known_lines.add(f"**Project:** [[{fm['project']}]]")
+        if fm.get("date"):
+            known_lines.add(f"**Date:** {fm['date']}")
+        if fm.get("session"):
+            known_lines.add(f"**Session:** [[{fm['session']}]]")
+        known_lines.add(render_body_tags(old_tags, [f"project/{fm.get('project', '')}", fm.get("type", "")]))
+        for line in body.split("\n"):
+            value = line.strip()
+            if not value:
+                continue
+            if value.startswith("# ") and _strip_lead_icon(value[2:]) == old_title:
+                continue
+            if value not in known_lines:
+                return False
+        return (old_title == title.strip() and old_desc == desc.strip()
+                and old_prevention == prevention.strip() and set(old_tags) == set(tags))
+    except (OSError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _writer_note_payload(body: str, fm: dict) -> str | None:
+    """Return a full payload only when the remaining footer is known metadata."""
+    project, ntype = fm.get("project"), fm.get("type")
+    marker = f"\n\n**Project:** [[{project}]]\n**Date:** {fm.get('date', '')}"
+    payload, separator, footer = body.rpartition(marker)
+    if not separator:
+        return None
+    tags = fm.get("tags") or []
+    if (not isinstance(project, str) or ntype not in TYPE_FOLDER
+            or not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags)):
+        return None
+    allowed = {"", render_body_tags(tags, [f"project/{project}", ntype])}
+    if fm.get("session"):
+        allowed.add(f"**Session:** [[{fm['session']}]]")
+    for field, label in (("supersedes", "Supersedes"), ("resolves", "Resolves")):
+        stems = _list_field(fm.get(field))
+        if stems:
+            allowed.add(f"_{label}: " + ", ".join(f"[[{stem}]]" for stem in stems) + "_")
+    lines = footer.split("\n")
+    i, related_seen = 0, False
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if line == "## Related notes" and not related_seen:
+            related_seen = True
+            start = i
+            while i < len(lines):
+                link = re.fullmatch(r"- \[\[([a-zA-Z0-9_-]+)\]\]", lines[i])
+                if not link:
+                    break
+                target = parse_typed_stem(link[1])
+                if not target or target["project"] != project or target["date"] != fm.get("date"):
+                    return None
+                i += 1
+            if i == start:
+                return None
+        elif line not in allowed:
+            return None
+    return payload.lstrip("\n")
+
+
+def _replacement_payload_hash(fm: dict, body: str) -> str | None:
+    """Bind deferred authority to the full assertion and scope, excluding known metadata."""
+    project, ntype = fm.get("project"), fm.get("type")
+    if not isinstance(project, str) or ntype not in TYPE_FOLDER:
+        return None
+    payload = _writer_note_payload(body, fm)
+    if payload is None:
+        payload = body.strip("\n")  # unknown/manual text is substantive, never discarded
+    if not payload:
+        return None
+    import hashlib                       # cold write/maintenance path only
+    encoded = json.dumps([project, ntype, payload], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _replacement_binding(old_path: Path, new_fm: dict, new_body: str) -> str | None:
+    """The current two-sided assertion identity; filenames alone grant no authority."""
+    try:
+        old_fm, old_body = _read_frontmatter(old_path.read_text(encoding="utf-8"))
+        if old_fm.get("project") != new_fm.get("project") or old_fm.get("type") != new_fm.get("type"):
+            return None
+        old_hash = _replacement_payload_hash(old_fm, old_body)
+        new_hash = _replacement_payload_hash(new_fm, new_body)
+        return f"{old_hash}:{new_hash}" if old_hash and new_hash else None
+    except (OSError, UnicodeError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _same_session_payload_matches(body: str, fm: dict, title: str, desc: str,
+                                  prevention: str, project: str, ntype: str) -> bool:
+    """Compare the complete writer-rendered payload without lossy first-line parsing."""
+    if fm.get("project") != project or fm.get("type") != ntype:
+        return False
+    payload = _writer_note_payload(body, fm)
+    expected = f"# {TYPE_ICON.get(ntype, '')} {title}".strip()
+    if desc:
+        expected += "\n\n" + desc
+    if prevention:
+        expected += "\n\n**Prevention:** " + prevention
+    return payload == expected
+
+
 def write_typed_note(folder: str, item, project: str, date: str,
                      tags: list, ntype: str,
                      session_stem_: str | None = None,
@@ -758,13 +952,33 @@ def write_typed_note(folder: str, item, project: str, date: str,
     absorb_into = None
     absorb_recur, absorb_sources = 0, set()
     absorb_self = False                 # W7: a same-session refresh is the note's own history
+    absorb_payload_prevention: str | None = None
     contested_olds: list = []           # K8: same-slug notes kept apart as siblings, stamped after the write
     for old in _live_typed_paths(p, project, ntype, slug):
         try:
-            prev_fm, _ = _read_frontmatter(old.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+            prev_fm, _previous_body = _read_frontmatter(old.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
             continue
         if session_stem_ and prev_fm.get("session") == session_stem_:
+            # Session ownership is provenance, not proof that two rules are identical.
+            _ok, _rule = _same_replacement(old, title, desc, supersedes_title, contradicts_title,
+                                           prevention=prevention, project=project, ntype=ntype)
+            if _rule != "explicit":
+                # Try the exact payload first: literal Markdown examples are not fields.
+                _effective_prevention = prevention
+                _ok = _same_session_payload_matches(
+                    _previous_body, prev_fm, title, desc, prevention, project, ntype)
+                if not _ok and not prevention:
+                    _, _, _effective_prevention = _parse_note_body(_previous_body.split("\n"))
+                    _ok = _same_session_payload_matches(
+                        _previous_body, prev_fm, title, desc, _effective_prevention, project, ntype)
+                if _ok:
+                    absorb_payload_prevention = _effective_prevention
+                _rule = "identical_payload" if _ok else "changed_payload"
+            if not _ok:
+                log(f"Same-session sibling kept (K8, {_rule}): {old.stem}")
+                contested_olds.append(old)
+                continue
             # Same-session re-encounter (crash retry OR the B1 grown-transcript
             # re-process): REFRESH the note in place instead of the old stamp-only
             # skip. The caller pushes THIS extraction into the embedding cache and
@@ -778,7 +992,9 @@ def write_typed_note(folder: str, item, project: str, date: str,
             absorb_self = True
             log(f"Same-session refresh (absorb): {old.stem}")
             break
-        if old.stem == base_stem:
+        if (old.stem == base_stem or
+                (not supersedes_title and not contradicts_title
+                 and (parse_typed_stem(old.stem) or {}).get("date") == date)):
             # Same day, same slug, different (or unknown) session: the same lesson
             # re-encountered. supersede_note refuses self-stem retirement and
             # _unique_path would mint a '-2' twin standing as a second current truth.
@@ -788,7 +1004,8 @@ def write_typed_note(folder: str, item, project: str, date: str,
             # the new text into cache/index (a split-brain no incremental path healed),
             # and session-less writers (api.remember retries, weekly distill re-runs)
             # bypassed absorb entirely, minting '-2' twins.
-            _ok, _rule = _same_replacement(old, title, desc, supersedes_title, contradicts_title)
+            _ok, _rule = _same_replacement(old, title, desc, supersedes_title, contradicts_title,
+                                           prevention=prevention, project=project, ntype=ntype)
             if not _ok:
                 # K8: not proven the same fact - a SIBLING (`-2`), the earlier statement keeps being
                 # served, and the pair is stamped contested for the sleep-time judge.
@@ -834,10 +1051,16 @@ def write_typed_note(folder: str, item, project: str, date: str,
     for old in _reconcilable_typed_paths(p, project, ntype, slug):
         if absorb_into is not None and old == absorb_into:
             continue                    # the absorb target is refreshed in place, never retired
-        if old.stem != base_stem:
+        if old.stem != write_stem:
             if old in contested_olds:
                 continue                # a same-day sibling already kept apart above
-            _ok, _rule = _same_replacement(old, title, desc, supersedes_title, contradicts_title)
+            _ok, _rule = _same_replacement(old, title, desc, supersedes_title, contradicts_title,
+                                           prevention=prevention, project=project, ntype=ntype)
+            if (_ok and _rule != "explicit"
+                    and _list_field(_read_frontmatter_file(old).get("replacement_candidates"))):
+                # Its own unresolved targets still point at this source identity.
+                # Keep it until adjudication rather than stranding that authority.
+                _ok, _rule = False, "pending_replacement"
             if not _ok:
                 # K8, the `r` branch: the same slug on another day used to retire the earlier note by
                 # the title alone (7 of 17 still-true control notes on the two-day dating, ledger K8).
@@ -858,6 +1081,7 @@ def write_typed_note(folder: str, item, project: str, date: str,
             retire_via[old] = "explicit" if _rule == "explicit" else "slug"
             retire_hist[old] = (r_old, s_old)
     _retire_slugs_seen: set = set()
+    deferred_replacements: list[str] = []
     for other_title in (supersedes_title, contradicts_title):
         if not other_title:
             continue
@@ -877,6 +1101,7 @@ def write_typed_note(folder: str, item, project: str, date: str,
                     log(f"Explicit {('supersedes' if other_title == supersedes_title else 'contradicts')} "
                         f"held for the judge (K8): {old.stem}")
                     contested_olds.append(old)
+                    deferred_replacements.append(old.stem)
                     continue
                 # An explicit supersede/contradict (incl. the M-2 write-time semantic path) is ALSO a
                 # re-encounter of that lesson - carry its recurrence + sources forward, else
@@ -902,7 +1127,15 @@ def write_typed_note(folder: str, item, project: str, date: str,
                        | {o.stem for o in contested_olds})
         for old in _near_duplicate_paths(p, project, ntype, title, desc, prevention,
                                          _nd_exclude, entities=entities):
+            if not _twin_retirement_lossless(old, title, desc, prevention, tags,
+                                             project=project, ntype=ntype):
+                log(f"Near-duplicate candidate kept: {old.stem} (replacement not proven lossless)")
+                continue
             r_old, s_old = _note_recur_sources(old)
+            combined = prior_sources | s_old | ({session_stem_} if session_stem_ else set())
+            if len(combined) > RECUR_SOURCES_CAP:
+                log(f"Near-duplicate candidate kept: {old.stem} (combined sources exceed cap)")
+                continue
             prior_recur = max(prior_recur, r_old)
             prior_sources |= s_old
             to_retire.append(old)
@@ -990,14 +1223,25 @@ def write_typed_note(folder: str, item, project: str, date: str,
     # IT contested against the refreshed note - the sleep-time judge read OLD/NEW inverted and
     # retired the still-true sibling.
     _carried: dict = {}
+    _carried_claims: dict = {}
     if absorb_into is not None:
         try:
-            _old_fm = _read_frontmatter_file(absorb_into)
+            _old_fm, _old_body = _read_frontmatter(absorb_into.read_text(encoding="utf-8"))
         except Exception:                       # a corrupt prior must not lose the new note
-            _old_fm = {}
+            _old_fm, _old_body = {}, ""
         for _k in _ABSORB_CARRY_FIELDS:
             if _old_fm.get(_k) not in (None, "", [], {}):
                 _carried[_k] = _old_fm[_k]
+        # Deferred authority belongs to this exact assertion, not just its stem.
+        # A changed explicit refresh must not inherit the predecessor's claims.
+        _effective_prevention = (absorb_payload_prevention if absorb_payload_prevention is not None
+                                 else prevention)
+        if (_old_fm.get("replacement_candidates") and _same_session_payload_matches(
+                _old_body, _old_fm, title, desc, _effective_prevention, project, ntype)):
+            _carried["replacement_candidates"] = _list_field(_old_fm["replacement_candidates"])
+            _pins = _old_fm.get("replacement_payloads")
+            if isinstance(_pins, dict):
+                _carried_claims = _pins
 
     fm = {"date": date, "project": project, "tags": tags, "type": ntype}
     # M-5. Unlike every other frontmatter field, valid_from used to pass the raw LLM
@@ -1043,6 +1287,9 @@ def write_typed_note(folder: str, item, project: str, date: str,
             fm["sources"] = sorted(sources)[-RECUR_SOURCES_CAP:]
     if retired:
         fm["supersedes"] = retired
+    if deferred_replacements and not quarantine_reason:
+        fm["replacement_candidates"] = list(dict.fromkeys(
+            _carried.get("replacement_candidates", []) + deferred_replacements))
     if resolved:
         fm["resolves"] = resolved
     icon = TYPE_ICON.get(ntype, "")
@@ -1078,8 +1325,14 @@ def write_typed_note(folder: str, item, project: str, date: str,
         # whose prevention half is missing tells an agent that something broke and not
         # what to do differently - which is the failure this whole store exists to
         # prevent, and 659 of 1549 live mistakes were in that state (review 2026-09).
-        if not (prevention or "").strip() and (_p_old or "").strip():
+        if absorb_payload_prevention is not None:
+            prevention = absorb_payload_prevention
+            if isinstance(item, dict):
+                item["prevention"] = prevention
+        elif not (prevention or "").strip() and (_p_old or "").strip():
             prevention = _p_old.strip()
+            if isinstance(item, dict):
+                item["prevention"] = prevention
         for _frag in (_d_old, _p_old):
             _frag = (_frag or "").strip()
             if _frag and _frag not in desc and _frag not in prevention:
@@ -1150,6 +1403,25 @@ def write_typed_note(folder: str, item, project: str, date: str,
         body += ["", "## Related notes", *(f"- [[{s}]]" for s in related)]
 
     body += ["", body_tags]
+    if fm.get("replacement_candidates") and not quarantine_reason:
+        # Compute fresh claims after rendering all substantive history/prevention.
+        # Carry only claims still bound to both original assertions. A manual edit
+        # or an in-place target replacement cannot inherit stale destructive rights.
+        new_body = "\n".join(body[1:])
+        pins = {}
+        for target in fm["replacement_candidates"]:
+            if not re.fullmatch(r"[^\s,;\[\]()/\\:]+", target):
+                continue
+            old_path = next((q for q in (p / f"{target}.md", p / "Archive" / f"{target}.md")
+                             if q.is_file()), None)
+            if old_path is None:
+                continue
+            binding = _replacement_binding(old_path, fm, new_body)
+            if binding and (target in deferred_replacements or _carried_claims.get(target) == binding):
+                pins[target] = binding
+        fm["replacement_candidates"] = [s for s in fm["replacement_candidates"] if s in pins]
+        fm["replacement_payloads"] = pins
+        body[0] = fm_block(fm)
     write_atomic(fp, "\n".join(body))
     if quarantine_reason:
         log(f"Quarantined note ({quarantine_reason}): {folder}/Quarantine/{fp.name}")
@@ -1182,6 +1454,17 @@ def write_typed_note(folder: str, item, project: str, date: str,
         if old.stem != stem and old.stem not in _already_contests and _mark_contested(old, stem):
             log(f"Contested: {old.stem} <- {stem}")
     _ndup_register(stem, project, ntype, title, desc, prevention, entities)
+    # Text-only registration can make the SQLite graph authoritative before a
+    # later low-level write. Keep its touched source current even when no batch
+    # embedding publication follows; upsert_graph never builds an absent index.
+    _graph_index = _scale_index()
+    if _graph_index is not None:
+        try:
+            _graph_index.upsert_graph([stem])
+        except Exception as exc:
+            raise CacheWriteUnavailable(
+                "A memory note was saved, but search graph publication is incomplete; "
+                "preserve the memory files and inspect the storage before retrying.") from exc
     log(f"Written: {folder}/{fp.name}")
     _record_why(why, "written")
     return stem

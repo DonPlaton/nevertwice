@@ -330,10 +330,10 @@ def test_retire_on_drop_below_two_projects() -> None:
     live_universal = [p for p in universal_dir.glob("*.md")
                       if (m.parse_typed_stem(p.stem) or {}).get("project") == m.UNIVERSAL_PROJECT]
     check("no universal note remains LIVE", not live_universal, str(live_universal))
-    archived_universal = [p for p in (universal_dir / "Archive").glob("*.md")
+    archived_universal = [p for p in (universal_dir / "Archive" / "Superseded").glob("*.md")
                           if (m.parse_typed_stem(p.stem) or {}).get("project") == m.UNIVERSAL_PROJECT]
-    check("it was moved to Archive/, not deleted", bool(archived_universal),
-          str(list((universal_dir / "Archive").glob("*.md"))))
+    check("it was preserved in Archive/Superseded/", bool(archived_universal),
+          str(list((universal_dir / "Archive" / "Superseded").glob("*.md"))))
 
 
 def test_a_cache_stamp_mismatch_is_refused() -> None:

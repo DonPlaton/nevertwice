@@ -37,12 +37,13 @@ attach itself to an unrelated later statement. A6.7 also stops a purely generic 
 ("What made you pick it?", "How was it?") from travelling at all: a question with no topical
 word (`_GENERIC_Q_WORDS`) carries no subject, and prefixing it only spends the answer's budget.
 
-Standard library only (`re`): imported through `_sibling("episodic")`, and the chunker runs
+Standard library only (`json`, `re`): imported through `_sibling("episodic")`, and the chunker runs
 inline on the session's write path, where an import of the store or the embedder would be a cost
 paid on every capture.
 """
 from __future__ import annotations
 
+import json
 import re
 
 __all__ = ["MAX_CHUNK_CHARS", "extract_episodic_chunks"]
@@ -64,7 +65,7 @@ _HEADER_RE = re.compile(
 #: `<role>: <body>`. `user`/`assistant`/`system` are the agent-hook roles; the capitalised arm
 #: is a NAMED speaker - a dialogue transcript ("Caroline: I went to the museum") uses a name in
 #: the role slot, and the name is what the note has to preserve.
-_TURN_RE = re.compile(r"^(user|assistant|system|[A-Z][a-zA-Z0-9_-]{1,24}):\s*(.*)$")
+_TURN_RE = re.compile(r"^(user|assistant|system|[^\W\d_][\w-]{1,24}):\s*(.*)$")
 
 #: Where a session date can be recovered when the caller did not supply one.
 _DATE_IN_TRANSCRIPT_RE = re.compile(r"Conversation from (\d{4}-\d{2}-\d{2})")
@@ -75,7 +76,28 @@ _DATE_IN_TRANSCRIPT_RE = re.compile(r"Conversation from (\d{4}-\d{2}-\d{2})")
 _USER_ROLES = frozenset(("user",))
 _ASSISTANT_ROLES = frozenset(("assistant",))
 _SKIP_ROLES = frozenset(("system",))
-_CONTEXT_ROLES = _ASSISTANT_ROLES | _SKIP_ROLES
+_TOOL_OBSERVATION_ROLE = "__tool_observation__"
+_CONTEXT_ROLES = _ASSISTANT_ROLES | _SKIP_ROLES | {_TOOL_OBSERVATION_ROLE}
+
+
+def _is_tool_observation(body: str) -> bool:
+    """Recognize only the reader's wire format, not a legacy named speaker."""
+    def unique_members(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("Duplicate tool observation member")
+        return value
+
+    try:
+        value = json.loads(body, object_pairs_hook=unique_members)
+    except (ValueError, TypeError):
+        return False
+    return (isinstance(value, dict)
+            and set(value) == {"tool_use_id", "is_error", "content", "truncated"}
+            and isinstance(value["tool_use_id"], str)
+            and (value["is_error"] is None or type(value["is_error"]) is bool)
+            and isinstance(value["content"], str)
+            and type(value["truncated"]) is bool)
 
 #: Markdown labels that sit inside an assistant turn (`Cons: ...`, `Cost: ...`) and match the
 #: capitalised named-speaker arm of `_TURN_RE`. They are not speakers: in a `user:`/`assistant:`
@@ -178,11 +200,18 @@ def _turns(transcript: str) -> list[tuple[str, str]]:
         if mo:
             cand_role = mo.group(1).strip()
             cand_low = cand_role.lower()
-            if cand_low not in _NON_SPEAKER_LABELS and (
+            # Keep named speakers across alphabets, including uncased scripts.
+            # Lowercase prose labels remain continuations. Agent-role transcripts
+            # still accept only their known roles, not names inside an example.
+            named = not cand_role[0].islower()
+            tool_observation = line.startswith("tool: ") and _is_tool_observation(mo.group(2))
+            known_role = cand_low in (_USER_ROLES | _ASSISTANT_ROLES | _SKIP_ROLES) or tool_observation
+            if (known_role or named) and cand_low not in _NON_SPEAKER_LABELS and (
                     not has_ua
-                    or cand_low in (_USER_ROLES | _ASSISTANT_ROLES | _SKIP_ROLES)):
+                    or known_role):
                 flush()
-                role, buf = cand_role, [mo.group(2)]
+                role = _TOOL_OBSERVATION_ROLE if tool_observation else cand_role
+                buf = [mo.group(2)]
                 continue
             # Not a header after all: a label (`Cons:`) or a named speaker inside a
             # `user:`/`assistant:` dialogue. Fall through so the line stays in this turn.
@@ -262,41 +291,21 @@ def extract_episodic_chunks(transcript: str, session_date: str = "", session_id:
     buf, buf_kind = "", ""
     prev_q = ""
     all_turns = _turns(text)
-    named_speakers = []
-    for _r, _ in all_turns:
-        if _r.strip().lower() not in (_USER_ROLES | _ASSISTANT_ROLES | _SKIP_ROLES) and _r not in named_speakers:
-            named_speakers.append(_r)
     for role, body in all_turns:
         kind = "context" if role.strip().lower() in _CONTEXT_ROLES else "speaker"
-        if kind == "speaker" and len(named_speakers) == 2 and role in named_speakers:
-            other_sp = named_speakers[1] if named_speakers[0] == role else named_speakers[0]
-            body = re.sub(
-                r"\bI(?:\s+(chose|applied|am looking into)|('m looking into))\b",
-                lambda m: f"I ({role}; {other_sp} has not chosen or considered this agency) "
-                          f"{m.group(1) or 'am looking into'}",
-                body,
-            )
-        # A6.7: deterministic relationship-status annotation. A status question ("Are you
-        # single?") is answered by a phrase the status word is not in ("as a single parent",
-        # "after a tough breakup"), so the chunk itself names the state it evidences. Skipped
-        # when the body already says it, and `(?!\s*\[)` keeps a second pass a no-op.
-        if kind == "speaker" and "relationship status" not in body.lower():
-            body = re.sub(
-                r"\b(as a single parent|after (?:a |that )?tough breakup)\b(?!\s*\[)",
-                r"\1 [relationship status: single]",
-                body,
-                flags=re.I,
-            )
         #: A6.5: a speaker's answer carries the question it answers. The question is read from
         #: the turn's ORIGINAL text, before the carryover prefix is added, so a re-issued
         #: context cannot chain itself forward; and only a SPEAKER turn is prefixed, because a
         #: question attached to the assistant's own advice would look like the user's words.
-        asked = _last_question(body)
+        tool_observation = role == _TOOL_OBSERVATION_ROLE
+        asked = "" if tool_observation else _last_question(body)
         if kind == "speaker" and prev_q and prev_q.lower() not in body.lower():
             body = f"(re: {prev_q}) {body}"
         prev_q = asked
         prefix = (f"[Date: {day}] [Assistant context] " if kind == "context"
                   else f"[Date: {day} | Speaker: {role}] ")
+        if tool_observation:
+            prefix += "[Tool observation; not a user assertion] "
         #: Every piece repeats the role tag: a piece must never be separable from who said it,
         #: and packing is what decides whether two pieces share a chunk, not the split.
         room = limit - len(prefix)

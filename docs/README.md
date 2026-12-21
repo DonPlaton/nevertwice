@@ -46,6 +46,7 @@ click from here, and `tests/_test_docs_map.py` fails the build if that stops bei
 | Doc | What it answers |
 |---|---|
 | [BENCHMARKS.md](BENCHMARKS.md) | Retrieval quality and hot-path speed, with the command for each |
+| [REMEASUREMENT.md](REMEASUREMENT.md) | R1/R4/R5 repairs, source-verified copy migration, concurrency evidence and the next comparison's controls |
 | [`research/README.md`](../research/README.md) | Every study, its verdict, and the negative results we publish rather than bury |
 | [`research/BASELINES.md`](../research/BASELINES.md) | The baselines a headline has to clear before it may be published, and which ones have not been run |
 | [`research/PREREGISTRATION.md`](../research/PREREGISTRATION.md) | What the confirmatory run will test, fixed before it runs: hypotheses, endpoints, decision rules, and how large a corpus each needs |
@@ -99,6 +100,9 @@ click from here, and `tests/_test_docs_map.py` fails the build if that stops bei
 | [`research/data/README.md`](../research/data/README.md) | Fetching the LongMemEval dataset the benchmarks need |
 
 ## Contribute
+
+- [Release review](RELEASE_REVIEW.md): audit scope, defects, verification and evidence limits.
+- [Launch plan](LAUNCH.md): developer positioning, public assets and the next release gates.
 
 | Doc | What it answers |
 |---|---|

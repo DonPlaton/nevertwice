@@ -16,6 +16,143 @@
 # load-bearing: module-level code below runs after every earlier part and before every later
 # one. `tests/_engine_source.py` reconstructs the whole body from these files.
 #<<<ENGINE-PART-BODY>>>
+# Session and typed-note archive operations share the engine namespace.
+
+def _mutation_publication_failed(exc=None):
+    _forget_memo()
+    raise CacheWriteUnavailable(
+        "Memory files were changed, but search index publication is incomplete; "
+        "preserve the files and inspect storage before retrying.") from exc
+
+
+def _archive_dest(arch: Path, name: str) -> Path:
+    """Collision-safe destination in an Archive/-style folder: a bare
+    os.replace(p, arch/p.name) silently OVERWROTE an already-archived note with
+    the same stem (a re-mined old transcript re-creates old stems dated by the
+    ORIGINAL session date) - destroying the earlier copy's merged fragments and
+    provenance (review 2026-08). Suffix -2, -3, ... instead."""
+    t = arch / name
+    if not t.exists():
+        return t
+    stem, ext = os.path.splitext(name)
+    for i in range(2, 100):
+        t = arch / f"{stem}-{i}{ext}"
+        if not t.exists():
+            return t
+    return arch / name
+
+
+def archive_old_sessions(days: int | None = None) -> int:
+    # Resolved HERE, not in the signature: a default argument is evaluated once at
+    # def time, so a module constant frozen there stops answering to the module.
+    days = ARCHIVE_AFTER_DAYS if days is None else days
+    sess = VAULT / "Sessions"
+    if not sess.exists():
+        return 0
+    arch = sess / "Archive"
+    arch.mkdir(exist_ok=True)
+    cutoff = (datetime.now() - timedelta(days=days)).date()
+    moved = 0
+    for p in sess.glob("*.md"):
+        try:
+            note_date = datetime.strptime(p.stem[:10], "%Y-%m-%d").date()
+        except ValueError:
+            try:
+                note_date = datetime.fromtimestamp(p.stat().st_mtime).date()
+            except OSError:
+                continue
+        if note_date >= cutoff:
+            continue
+        try:
+            os.replace(p, _archive_dest(arch, p.name))   # atomic; collision-safe name
+            moved += 1
+        except OSError as e:
+            log(f"Archive failed for {p.name}: {e}")
+    if moved:
+        log(f"Archived {moved} session note(s) older than {days}d")
+    return moved
+
+
+def archive_old_typed(days: int | None = None) -> int:
+    """Move typed notes (Patterns/Mistakes/Decisions) older than `days` into a
+    per-folder Archive/ subdir. Knowledge is preserved (moved, never deleted, and still
+    recallable - B2), but the live folders - and the dedup-grounding glob that scans them - stop
+    growing without bound (audit F24). Obsidian resolves [[stem]] regardless of
+    folder, so existing wikilinks keep working after the move.
+
+    A5/C10 (Q5): a `universal`-project note is EXEMPT from this date-based aging. Its stem's
+    date is when the cluster was last promoted, not when the lesson stopped being true -
+    `principles.py` re-derives the whole `universal` pool from the live corpus every
+    consolidation run, and its OWN retirement rule (a cluster's sources dropping below two
+    projects) is the correct forgetting signal for this project, not wall-clock age. Without
+    this exemption a universal note promoted once and never re-clustered (e.g. promotion
+    disabled again) would silently age out from under `retrieve_cross_project`, which is a
+    different, quieter failure than the deliberate retirement A5 already performs."""
+    # Resolved HERE, not in the signature: a default argument is evaluated once at
+    # def time, so a module constant frozen there stops answering to the module.
+    days = TYPED_ARCHIVE_AFTER_DAYS if days is None else days
+    moved = 0
+    archived_stems = []
+    cutoff = (datetime.now() - timedelta(days=days)).date()
+    for folder in TYPE_FOLDER.values():
+        d = VAULT / folder
+        if not d.exists():
+            continue
+        arch = d / "Archive"
+        arch.mkdir(exist_ok=True)
+        for p in d.glob("*.md"):
+            parsed = parse_typed_stem(p.stem)
+            if parsed and parsed["project"] == UNIVERSAL_PROJECT:
+                continue
+            try:
+                note_date = datetime.strptime(p.stem[:10], "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if note_date >= cutoff:
+                continue
+            try:
+                dest = _archive_dest(arch, p.name)            # collision-safe name
+                os.replace(p, dest)                           # atomic
+                moved += 1
+                archived_stems.append((p.stem, dest.stem))
+            except OSError as e:
+                log(f"Typed archive failed for {p.name}: {e}")
+    # B2 (K46, 2026-09-25): an archived note is OLD, not retracted - the engine's own rule
+    # (`_live_note_exists`: "Archive/ is age ... must still be recallable"). This pass used to drop
+    # the note's vector and index row as well (audit D2, "so archived titles stop surfacing"), and
+    # recall reads candidates from those two only, so every lesson older than the window - and
+    # every note an importer of old transcripts wrote - vanished from recall the day it was
+    # written. The file still moves (the live folders stay small); the entry stays, marked
+    # `archived` and re-keyed when the collision-safe name renamed the file. Ranking ages it
+    # through the existing decay (`_salience_mult`), no new parameter.
+    if archived_stems:
+        try:
+            cache = load_embed_cache()
+            put, gone = {}, []
+            for old, new in archived_stems:
+                entry = cache.get(old)
+                if not isinstance(entry, dict):
+                    continue
+                if new != old:
+                    cache.pop(old, None)
+                    gone.append(old)
+                entry["archived"] = True
+                cache[new] = entry
+                put[new] = entry
+            if put or gone:
+                if save_embed_cache(cache, put=put, delete=gone or None) is False:
+                    _mutation_publication_failed()
+                if gone and sync_scale_index(delete=gone) is False:
+                    _mutation_publication_failed()
+                if sync_scale_index(records=put) is False:
+                    _mutation_publication_failed()
+        except (CacheReadUnavailable, OSError) as exc:
+            _mutation_publication_failed(exc)
+    if moved:
+        log(f"Archived {moved} typed note(s) older than {days}d")
+    return moved
+
+
 # ── Note writers (Zettelkasten edition) ───────────────────────────────
 # Each note links to:
 #   - parent project   (Context/<project>.md)
@@ -32,7 +169,7 @@ def _unique_path(folder: Path, base_stem: str) -> Path:
     fingerprint when all numeric suffixes are taken, so we never silently
     overwrite an existing note.
 
-    A stem is taken when it exists in the live folder **or in `Superseded/`**. Checking
+    A stem is taken in the live folder, `Superseded/`, or `Archive/Superseded/`. Checking
     only the live folder let a retired stem be re-minted live, so the vault asserted both
     "retired, use the replacement" and "current" for one name - five basenames collided
     that way in the 2026-09 review, and every consumer keyed on stem (recall's Superseded
@@ -44,11 +181,12 @@ def _unique_path(folder: Path, base_stem: str) -> Path:
     a new note legitimately reuses its name.
     """
     retired = folder / "Superseded"
+    archived_retired = folder / "Archive" / "Superseded"
     for n in range(1, 10):
         suffix = "" if n == 1 else f"-{n}"
         name = f"{base_stem}{suffix}.md"
         fp = folder / name
-        if not fp.exists() and not (retired / name).exists():
+        if not fp.exists() and not (retired / name).exists() and not (archived_retired / name).exists():
             return fp
     import secrets
     fp = folder / f"{base_stem}-{secrets.token_hex(3)}.md"
@@ -133,6 +271,50 @@ def _ndup_register(stem: str, project: str, ntype: str, title: str,
                               "entities": list(entities or ()), "vec": vec})
 
 
+def _persisted_dedup_query(folder_path: Path, project: str, ntype: str,
+                           title: str, desc: str, prevention: str, exclude: set, kind):
+    """Return a proven query vector and its admitted cache snapshot, or decline reuse."""
+    try:
+        if EMBED_PROVIDER != "ollama" and (
+                (project is None and LOCAL_ONLY_PROJECTS)
+                or (project is not None and is_local_only(project))):
+            return None
+        donors = []
+        for stem in sorted(exclude):
+            parsed = parse_typed_stem(stem)
+            if (parsed and parsed["project"] == project and parsed["ntype"] == ntype
+                    and (folder_path / f"{stem}.md").is_file()):
+                donors.append(stem)
+        if not donors:
+            return None
+        stamp = _embed_cache_sig()
+        if stamp is None:
+            return None
+        cache = load_embed_cache()
+        if (not _cache_generation_safe() or _EMBED_CACHE_MEMO.get("data") is not cache
+                or _embed_cache_sig() != stamp):
+            return None
+        import hashlib
+        text = f"{title}\n{desc}\n{prevention}".strip()
+        identity = ("record-embedding-v1", *_embedding_input_identity(text, kind, project))
+        proof = hashlib.sha256(json.dumps(identity, ensure_ascii=False,
+                                         separators=(",", ":")).encode("utf-8")).hexdigest()
+        for stem in donors:
+            entry = cache.get(stem)
+            # A shared truncated input is not proof that two full rules are equal.
+            if (isinstance(entry, dict)
+                    and all(entry.get(key) == value for key, value in (
+                        ("project", project), ("ntype", ntype), ("title", title),
+                        ("desc", desc), ("prevention", prevention)))
+                    and entry.get("embedding_input_sha256") == proof
+                    and _valid_embedding_vector(entry.get("vec"))):
+                return entry["vec"], stamp, cache
+    except Exception:
+        # A failed optimization must still take the ordinary embedding/read path.
+        pass
+    return None
+
+
 def _near_duplicate_paths(folder_path: Path, project: str, ntype: str,
                           title: str, desc: str, prevention: str,
                           exclude: set, entities=None) -> list[Path]:
@@ -154,26 +336,32 @@ def _near_duplicate_paths(folder_path: Path, project: str, ntype: str,
     try:
         if not embed_cache_usable():
             return []
-        vec = embed_text(f"{title}\n{desc}\n{prevention}".strip(),
-                         kind=doc_embed_kind(), project=project)
-        if not vec:
-            return []
-        # B3: keyed on the snapshot AND its journal - the snapshot's mtime alone does not move
-        # when a capture appends, and this memo would go on answering from before the append.
-        mtime = _embed_cache_sig()
-        if mtime is None:
-            return []
-        if _NDUP_MEMO[0] != mtime:              # one parse per cache generation, not per note
-            _NDUP_MEMO[0] = mtime
-            _NDUP_MEMO[1] = load_embed_cache()
-            if _NDUP_PENDING:                   # entries now visible in the cache are done
-                _NDUP_PENDING[:] = [d for d in _NDUP_PENDING
-                                    if d["stem"] not in _NDUP_MEMO[1]]
+        text = f"{title}\n{desc}\n{prevention}".strip()
+        kind = doc_embed_kind()
+        cached = _persisted_dedup_query(folder_path, project, ntype, title, desc,
+                                        prevention, exclude, kind)
+        if cached is None:
+            # Keep fallback ordering: even a first capture with no cache attempts
+            # embedding; a transport may overlap publication of a newer cache.
+            vec = embed_text(text, kind=kind, project=project)
+            if not vec:
+                return []
+            mtime = _embed_cache_sig()
+            if mtime is None:
+                return []
+            cache_gen = (load_embed_cache() if _NDUP_MEMO[0] != mtime else _NDUP_MEMO[1]) or {}
+        else:
+            vec, mtime, cache_gen = cached
+        # B3: snapshot AND journal identify the generation. Publish only after a
+        # vector and successful load; a failed load must not stamp an older object.
+        if _NDUP_MEMO[0] != mtime or _NDUP_MEMO[1] is not cache_gen:
+            _NDUP_MEMO[:] = [mtime, cache_gen]
+            if _NDUP_PENDING:
+                _NDUP_PENDING[:] = [d for d in _NDUP_PENDING if d["stem"] not in cache_gen]
         _NDUP_LAST_VEC[0] = vec                 # for _ndup_register after a successful write
         twin_mode = WRITE_DEDUP_MODE != "cosine" and _twin_space_ok()
         floor = WRITE_DEDUP_PREFILTER if twin_mode else WRITE_DEDUP_SIM
         scored = []
-        cache_gen = _NDUP_MEMO[1] or {}
         pending = [d for d in _NDUP_PENDING
                    if d["project"] == project and d["ntype"] == ntype
                    and d["stem"] not in cache_gen]
@@ -371,19 +559,19 @@ def supersede_note(p: Path, new_stem: str, via: str = "slug", extra_fields: dict
         log(f"Supersede failed for {p.name} (unlink: {e}); rolled back the Superseded/ copy")
         return False
     _unregister_slug(p.stem)              # keep the grounding cache honest (audit A16)
-    index_follows = True                  # B3/F13: the index follows the cache, never ahead of it
-    if cache is not None:
-        #: The caller holds the vector cache and writes it once when its loop is done. Writing it
-        #: here as well cost one FULL rewrite per retired note - 2 093 ms a write on the owner's
-        #: 107 MB cache, so ~7 minutes for two hundred retirements in one consolidation, for a
-        #: file the caller was about to write anyway (K9, measured by the auditing session).
-        cache.pop(p.stem, None)
-    else:
-        cache = load_embed_cache()
-        if cache.pop(p.stem, None) is not None:
-            index_follows = save_embed_cache(cache, delete=[p.stem])      # B3: one record, journalled
-    if index_follows:
-        sync_scale_index(delete=[p.stem])     # drop from the SQLite index too (C2/C3)
+    try:
+        if cache is not None:
+            #: The caller owns the cache and writes it once after its loop (K9).
+            cache.pop(p.stem, None)
+        else:
+            cache = load_embed_cache()
+            if cache.pop(p.stem, None) is not None:
+                if save_embed_cache(cache, delete=[p.stem]) is False:
+                    _mutation_publication_failed()
+        if sync_scale_index(delete=[p.stem]) is False:
+            _mutation_publication_failed()
+    except (CacheReadUnavailable, OSError) as exc:
+        _mutation_publication_failed(exc)
     log(f"Superseded {p.stem} → {new_stem}")
     return True
 
@@ -411,12 +599,17 @@ def mark_resolved(mistake_fp: Path, by_stem: str) -> bool:
     # Propagate the flag to the retrieval substrate NOW so the salience de-weight
     # actually applies - it was otherwise dead until the next full embed --rebuild,
     # because the live cache/index never carried `resolved` (critic round 3).
-    cache = load_embed_cache()
-    rec = cache.get(mistake_fp.stem)
-    if isinstance(rec, dict) and not rec.get("resolved"):
-        rec["resolved"] = True
-        if save_embed_cache(cache, put={mistake_fp.stem: rec}):   # B3: one record, journalled
-            sync_scale_index(records={mistake_fp.stem: rec})      # the index follows the cache
+    try:
+        cache = load_embed_cache()
+        rec = cache.get(mistake_fp.stem)
+        if isinstance(rec, dict) and not rec.get("resolved"):
+            rec["resolved"] = True
+            if save_embed_cache(cache, put={mistake_fp.stem: rec}) is False:
+                _mutation_publication_failed()
+            if sync_scale_index(records={mistake_fp.stem: rec}) is False:
+                _mutation_publication_failed()
+    except (CacheReadUnavailable, OSError) as exc:
+        _mutation_publication_failed(exc)
     log(f"Resolved {mistake_fp.stem} ← {by_stem}")
     return True
 
@@ -614,16 +807,21 @@ def _facts_source(transcript: str) -> str:
     return _PREAMBLE_RE.sub("", transcript or "", count=1)
 
 
-def _note_facts(item: dict, source: str) -> list[str]:
+def _note_facts(item: dict, source: str, *, harvest: bool = True) -> list[str]:
     """The literals to preserve for one note: the extractor's named facts first (semantic pick),
     then harvested ones to fill up to the per-note cap. Deduped against each other and against the
-    description, bounded by count and characters so the store-bytes gate holds."""
+    description, bounded by count and characters so the store-bytes gate holds.
+
+    Code-literal salvage is optional: command-shaped conversational prose is not
+    evidence for an all-domain note. Explicitly named, verbatim facts still survive.
+    """
     desc = item.get("description", "") or ""
     dl = _norm_ws(desc)
     named = _verbatim_facts(item.get("facts"), source)
     excl = {_norm_ws(f) for f in named}
-    harvested = _harvest_literals(source, f"{item.get('title', '')} {desc}",
-                                  want=_FACTS_MAX_N, exclude=excl)
+    harvested = (_harvest_literals(source, f"{item.get('title', '')} {desc}",
+                                   want=_FACTS_MAX_N, exclude=excl)
+                 if harvest else [])
     out, seen, used = [], set(), 0
     for f in named + harvested:
         key = _norm_ws(f)
@@ -645,5 +843,40 @@ def _facts_in(desc: str) -> set:
         return set()
     tail = desc.split(_FACTS_MARK.strip(), 1)[1]
     return {_norm_ws(f) for f in tail.split("\u00b7") if _norm_ws(f)}
+
+
+def _cache_generation_safe() -> bool:
+    """Can a writer or rebuild use the current complete cache generation?"""
+    path = EMBED_CACHE
+    journal = _journal_path(path)
+    try:
+        sig = _cache_pair_stamp(path, journal)
+        if sig[1] is None:
+            # A backup or orphan journal without a primary is not an empty store.
+            return sig[2] is None and not path.with_name(path.name + ".bak").exists()
+        memo = _EMBED_CACHE_MEMO
+        if memo.get("sig") != sig or memo.get("data") is None:
+            load_embed_cache()
+            memo = _EMBED_CACHE_MEMO
+        return (memo.get("sig") == sig and memo.get("data") is not None
+                and memo.get("complete", False) and path == EMBED_CACHE
+                and sig == _cache_pair_stamp(path, journal))
+    except (OSError, CacheReadUnavailable):
+        return False
+
+
+def _finish_journal_tail(fh) -> None:
+    """Preserve a complete unterminated record; discard only a torn final fragment."""
+    fh.seek(0)
+    body = fh.read()
+    start = body.rfind(b"\n") + 1
+    try:
+        json.loads(body[start:])
+    except ValueError:
+        fh.truncate(start)
+        log("Embed cache journal: cut a torn tail before appending")
+    else:
+        fh.seek(0, os.SEEK_END)
+        fh.write(b"\n")
 
 

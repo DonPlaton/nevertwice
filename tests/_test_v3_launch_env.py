@@ -394,15 +394,23 @@ if link(C.runs_root / "s3" / "r" / "arm", TMP / "owner_home"):
 # B-PY310-JUNCTION (the auditor's gate on b60190a): a second _is_link (d69000b) calling os.path.isjunction - Python
 # 3.12's - shadowed the first, so every path check died with AttributeError on 3.10 (17 suites, Windows and Linux)
 import ast as _ast  # noqa: E402
+from _tracked_files import tracked_files  # noqa: E402 - project sources, not downloaded corpora
 _defs: dict = {}
-_mods = [*sorted((ROOT / "research").rglob("*.py")), *sorted((ROOT / "nevertwice").rglob("*.py")),
-         *sorted(ROOT.glob("*.py"))]                  # the auditor: research/ and the root modules (sandbox_guard ...)
+# Approved contract revision, 2026-10-26: downloaded, untracked Flask sources carry
+# legitimate typing.overload signatures. The gate owns every tracked project module;
+# downloaded research inputs are not implementations shipped by this repository.
+_mods = [ROOT / rel for rel in tracked_files(ROOT)
+         if rel.endswith(".py") and
+         (rel.startswith(("research/", "nevertwice/")) or "/" not in rel)]
+check("B-PY310-JUNCTION: the scan includes the launch contract, engine entrypoint and root sandbox",
+      all(ROOT / rel in _mods for rel in
+          ("research/v3/launch.py", "nevertwice/memory_hook.py", "sandbox_guard.py")))
 for _p in _mods:
     for _n in _ast.parse(_p.read_text(encoding="utf-8")).body:
         if isinstance(_n, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
             _defs.setdefault((_p.relative_to(ROOT).as_posix(), _n.name), []).append(_n.lineno)
 _twice = {k: v for k, v in _defs.items() if len(v) > 1}
-check("B-PY310-JUNCTION: no module in research/, nevertwice/ or the root defines a top-level name twice - a later def "
+check("B-PY310-JUNCTION: no tracked module in research/, nevertwice/ or the root defines a top-level name twice - a later def "
       "silently replaces the earlier one for every caller in the module (launch._is_link did)",
       not _twice and any(k[0] == "sandbox_guard.py" for k in _defs), f"{len(_mods)} modules; twice: {_twice}")
 _isj = getattr(os.path, "isjunction", None)

@@ -1,0 +1,1415 @@
+{
+  "primary_point_arithmetic": "Independent exact rational sums; floating output difference below1e-12",
+  "original_intervals_reestimated": false,
+  "original_decision_rule_verified": true,
+  "analysis_or_thresholds_changed": false,
+  "robustness_status": "Post-hoc descriptive diagnostics; not a new primary metric or a replacement for model repetitions",
+  "per_arm_metrics": [
+    {
+      "corpus": "lme",
+      "arm": "nevertwice",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "lme",
+      "arm": "mem0",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "lme",
+      "arm": "langmem",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "lme",
+      "arm": "graphify",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "lme",
+      "arm": "claude",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "locomo",
+      "arm": "nevertwice",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "locomo",
+      "arm": "mem0",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "locomo",
+      "arm": "langmem",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "locomo",
+      "arm": "graphify",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "locomo",
+      "arm": "claude",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "arena",
+      "arm": "nevertwice",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "arena",
+      "arm": "mem0",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "arena",
+      "arm": "langmem",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "arena",
+      "arm": "graphify",
+      "point_and_counts_match": true
+    },
+    {
+      "corpus": "arena",
+      "arm": "claude",
+      "point_and_counts_match": true
+    }
+  ],
+  "contrasts": [
+    {
+      "corpus": "lme",
+      "competitor": "mem0",
+      "paired_units": 25,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.12,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.04,
+      "most_influential_unit": {
+        "excluded_unit": "lme-6222b6eb",
+        "difference": 0.16666666666666666,
+        "change_from_all": 0.04666666666666667
+      },
+      "leave_one_out_min": 0.08333333333333333,
+      "leave_one_out_max": 0.16666666666666666,
+      "leave_one_out": [
+        {
+          "excluded_unit": "lme-3f1e9474",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-95228167",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-0bb5a684",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-6cb6f249",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-1903aded",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-6222b6eb",
+          "difference": 0.16666666666666666,
+          "change_from_all": 0.04666666666666667
+        },
+        {
+          "excluded_unit": "lme-8aef76bc",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-6a1eabeb",
+          "difference": 0.08333333333333333,
+          "change_from_all": -0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-8979f9ec",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-0bc8ad92",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-88432d0a",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-d24813b1",
+          "difference": 0.08333333333333333,
+          "change_from_all": -0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-9d25d4e0",
+          "difference": 0.08333333333333333,
+          "change_from_all": -0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-370a8ff4",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-6a27ffc2",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-gpt4_2f56ae70",
+          "difference": 0.16666666666666666,
+          "change_from_all": 0.04666666666666667
+        },
+        {
+          "excluded_unit": "lme-bbf86515",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-f9e8c073",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-59524333",
+          "difference": 0.08333333333333333,
+          "change_from_all": -0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-55241a1f",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-60bf93ed_abs",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-51a45a95",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-91b15a6e",
+          "difference": 0.08333333333333333,
+          "change_from_all": -0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-gpt4_85da3956",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        },
+        {
+          "excluded_unit": "lme-545bd2b5",
+          "difference": 0.125,
+          "change_from_all": 0.005
+        }
+      ]
+    },
+    {
+      "corpus": "lme",
+      "competitor": "langmem",
+      "paired_units": 25,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.0,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.04,
+      "most_influential_unit": {
+        "excluded_unit": "lme-3f1e9474",
+        "difference": -0.041666666666666664,
+        "change_from_all": -0.041666666666666664
+      },
+      "leave_one_out_min": -0.041666666666666664,
+      "leave_one_out_max": 0.041666666666666664,
+      "leave_one_out": [
+        {
+          "excluded_unit": "lme-3f1e9474",
+          "difference": -0.041666666666666664,
+          "change_from_all": -0.041666666666666664
+        },
+        {
+          "excluded_unit": "lme-95228167",
+          "difference": 0.041666666666666664,
+          "change_from_all": 0.041666666666666664
+        },
+        {
+          "excluded_unit": "lme-0bb5a684",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-6cb6f249",
+          "difference": -0.041666666666666664,
+          "change_from_all": -0.041666666666666664
+        },
+        {
+          "excluded_unit": "lme-1903aded",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-6222b6eb",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-8aef76bc",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-6a1eabeb",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-8979f9ec",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-0bc8ad92",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-88432d0a",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-d24813b1",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-9d25d4e0",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-370a8ff4",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-6a27ffc2",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-gpt4_2f56ae70",
+          "difference": 0.041666666666666664,
+          "change_from_all": 0.041666666666666664
+        },
+        {
+          "excluded_unit": "lme-bbf86515",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-f9e8c073",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-59524333",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-55241a1f",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-60bf93ed_abs",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-51a45a95",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-91b15a6e",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-gpt4_85da3956",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        },
+        {
+          "excluded_unit": "lme-545bd2b5",
+          "difference": 0.0,
+          "change_from_all": 0.0
+        }
+      ]
+    },
+    {
+      "corpus": "lme",
+      "competitor": "graphify",
+      "paired_units": 25,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.4,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.04,
+      "most_influential_unit": {
+        "excluded_unit": "lme-6222b6eb",
+        "difference": 0.4583333333333333,
+        "change_from_all": 0.058333333333333334
+      },
+      "leave_one_out_min": 0.375,
+      "leave_one_out_max": 0.4583333333333333,
+      "leave_one_out": [
+        {
+          "excluded_unit": "lme-3f1e9474",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-95228167",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-0bb5a684",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-6cb6f249",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-1903aded",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-6222b6eb",
+          "difference": 0.4583333333333333,
+          "change_from_all": 0.058333333333333334
+        },
+        {
+          "excluded_unit": "lme-8aef76bc",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-6a1eabeb",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-8979f9ec",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-0bc8ad92",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-88432d0a",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-d24813b1",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-9d25d4e0",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-370a8ff4",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-6a27ffc2",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-gpt4_2f56ae70",
+          "difference": 0.4583333333333333,
+          "change_from_all": 0.058333333333333334
+        },
+        {
+          "excluded_unit": "lme-bbf86515",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-f9e8c073",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-59524333",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-55241a1f",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-60bf93ed_abs",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-51a45a95",
+          "difference": 0.4583333333333333,
+          "change_from_all": 0.058333333333333334
+        },
+        {
+          "excluded_unit": "lme-91b15a6e",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        },
+        {
+          "excluded_unit": "lme-gpt4_85da3956",
+          "difference": 0.4166666666666667,
+          "change_from_all": 0.016666666666666666
+        },
+        {
+          "excluded_unit": "lme-545bd2b5",
+          "difference": 0.375,
+          "change_from_all": -0.025
+        }
+      ]
+    },
+    {
+      "corpus": "lme",
+      "competitor": "claude",
+      "paired_units": 25,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": -0.12,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.04,
+      "most_influential_unit": {
+        "excluded_unit": "lme-gpt4_2f56ae70",
+        "difference": -0.08333333333333333,
+        "change_from_all": 0.03666666666666667
+      },
+      "leave_one_out_min": -0.125,
+      "leave_one_out_max": -0.08333333333333333,
+      "leave_one_out": [
+        {
+          "excluded_unit": "lme-3f1e9474",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-95228167",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-0bb5a684",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-6cb6f249",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-1903aded",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-6222b6eb",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-8aef76bc",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-6a1eabeb",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-8979f9ec",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-0bc8ad92",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-88432d0a",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-d24813b1",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-9d25d4e0",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-370a8ff4",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-6a27ffc2",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-gpt4_2f56ae70",
+          "difference": -0.08333333333333333,
+          "change_from_all": 0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-bbf86515",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-f9e8c073",
+          "difference": -0.08333333333333333,
+          "change_from_all": 0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-59524333",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-55241a1f",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-60bf93ed_abs",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-51a45a95",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-91b15a6e",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        },
+        {
+          "excluded_unit": "lme-gpt4_85da3956",
+          "difference": -0.08333333333333333,
+          "change_from_all": 0.03666666666666667
+        },
+        {
+          "excluded_unit": "lme-545bd2b5",
+          "difference": -0.125,
+          "change_from_all": -0.005
+        }
+      ]
+    },
+    {
+      "corpus": "locomo",
+      "competitor": "mem0",
+      "paired_units": 10,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": -0.015754718281550933,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.1309164149043303,
+      "most_influential_unit": {
+        "excluded_unit": "locomo-conv-43",
+        "difference": -0.023306963171539078,
+        "change_from_all": -0.007552244889988147
+      },
+      "leave_one_out_min": -0.023306963171539078,
+      "leave_one_out_max": -0.009952271113920138,
+      "leave_one_out": [
+        {
+          "excluded_unit": "locomo-conv-26",
+          "difference": -0.0179170964392738,
+          "change_from_all": -0.0021623781577228673
+        },
+        {
+          "excluded_unit": "locomo-conv-43",
+          "difference": -0.023306963171539078,
+          "change_from_all": -0.007552244889988147
+        },
+        {
+          "excluded_unit": "locomo-conv-48",
+          "difference": -0.0180818788124059,
+          "change_from_all": -0.0023271605308549676
+        },
+        {
+          "excluded_unit": "locomo-conv-41",
+          "difference": -0.013681187445880172,
+          "change_from_all": 0.0020735308356707592
+        },
+        {
+          "excluded_unit": "locomo-conv-30",
+          "difference": -0.01131451491637605,
+          "change_from_all": 0.004440203365174884
+        },
+        {
+          "excluded_unit": "locomo-conv-50",
+          "difference": -0.020570081758476962,
+          "change_from_all": -0.00481536347692603
+        },
+        {
+          "excluded_unit": "locomo-conv-42",
+          "difference": -0.012850319977257774,
+          "change_from_all": 0.0029043983042931587
+        },
+        {
+          "excluded_unit": "locomo-conv-44",
+          "difference": -0.01922628722377529,
+          "change_from_all": -0.0034715689422243606
+        },
+        {
+          "excluded_unit": "locomo-conv-47",
+          "difference": -0.010989348112207226,
+          "change_from_all": 0.004765370169343705
+        },
+        {
+          "excluded_unit": "locomo-conv-49",
+          "difference": -0.009952271113920138,
+          "change_from_all": 0.005802447167630795
+        }
+      ]
+    },
+    {
+      "corpus": "locomo",
+      "competitor": "langmem",
+      "paired_units": 10,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.0914474756274329,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.1309164149043303,
+      "most_influential_unit": {
+        "excluded_unit": "locomo-conv-48",
+        "difference": 0.08212427184772635,
+        "change_from_all": -0.00932320377970655
+      },
+      "leave_one_out_min": 0.08212427184772635,
+      "leave_one_out_max": 0.09863962630125228,
+      "leave_one_out": [
+        {
+          "excluded_unit": "locomo-conv-26",
+          "difference": 0.09075445442802925,
+          "change_from_all": -0.0006930211994036419
+        },
+        {
+          "excluded_unit": "locomo-conv-43",
+          "difference": 0.08250655501692061,
+          "change_from_all": -0.008940920610512283
+        },
+        {
+          "excluded_unit": "locomo-conv-48",
+          "difference": 0.08212427184772635,
+          "change_from_all": -0.00932320377970655
+        },
+        {
+          "excluded_unit": "locomo-conv-41",
+          "difference": 0.0953425819856725,
+          "change_from_all": 0.003895106358239612
+        },
+        {
+          "excluded_unit": "locomo-conv-30",
+          "difference": 0.09863962630125228,
+          "change_from_all": 0.007192150673819389
+        },
+        {
+          "excluded_unit": "locomo-conv-50",
+          "difference": 0.08934517076790376,
+          "change_from_all": -0.0021023048595291333
+        },
+        {
+          "excluded_unit": "locomo-conv-42",
+          "difference": 0.09675066238123407,
+          "change_from_all": 0.005303186753801178
+        },
+        {
+          "excluded_unit": "locomo-conv-44",
+          "difference": 0.09498923897902924,
+          "change_from_all": 0.0035417633515963517
+        },
+        {
+          "excluded_unit": "locomo-conv-47",
+          "difference": 0.09339323596521502,
+          "change_from_all": 0.0019457603377821286
+        },
+        {
+          "excluded_unit": "locomo-conv-49",
+          "difference": 0.08990040761775826,
+          "change_from_all": -0.0015470680096746226
+        }
+      ]
+    },
+    {
+      "corpus": "locomo",
+      "competitor": "graphify",
+      "paired_units": 10,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.33448814236487956,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.1309164149043303,
+      "most_influential_unit": {
+        "excluded_unit": "locomo-conv-30",
+        "difference": 0.3414657218780061,
+        "change_from_all": 0.006977579513126514
+      },
+      "leave_one_out_min": 0.32896267642305355,
+      "leave_one_out_max": 0.3414657218780061,
+      "leave_one_out": [
+        {
+          "excluded_unit": "locomo-conv-26",
+          "difference": 0.3310889365033817,
+          "change_from_all": -0.0033992058614978485
+        },
+        {
+          "excluded_unit": "locomo-conv-43",
+          "difference": 0.3315121726865238,
+          "change_from_all": -0.0029759696783558166
+        },
+        {
+          "excluded_unit": "locomo-conv-48",
+          "difference": 0.32910086034385566,
+          "change_from_all": -0.005387282021023929
+        },
+        {
+          "excluded_unit": "locomo-conv-41",
+          "difference": 0.3328436689960103,
+          "change_from_all": -0.0016444733688692485
+        },
+        {
+          "excluded_unit": "locomo-conv-30",
+          "difference": 0.3414657218780061,
+          "change_from_all": 0.006977579513126514
+        },
+        {
+          "excluded_unit": "locomo-conv-50",
+          "difference": 0.32896267642305355,
+          "change_from_all": -0.005525465941826019
+        },
+        {
+          "excluded_unit": "locomo-conv-42",
+          "difference": 0.34110248101820995,
+          "change_from_all": 0.006614338653330376
+        },
+        {
+          "excluded_unit": "locomo-conv-44",
+          "difference": 0.3354676596685045,
+          "change_from_all": 0.0009795173036249358
+        },
+        {
+          "excluded_unit": "locomo-conv-47",
+          "difference": 0.3340136969769618,
+          "change_from_all": -0.0004744453879177717
+        },
+        {
+          "excluded_unit": "locomo-conv-49",
+          "difference": 0.3389525811631082,
+          "change_from_all": 0.004464438798228641
+        }
+      ]
+    },
+    {
+      "corpus": "locomo",
+      "competitor": "claude",
+      "paired_units": 10,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.051160210509184,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.1309164149043303,
+      "most_influential_unit": {
+        "excluded_unit": "locomo-conv-43",
+        "difference": 0.04520460666787467,
+        "change_from_all": -0.005955603841309327
+      },
+      "leave_one_out_min": 0.04520460666787467,
+      "leave_one_out_max": 0.05678488106993562,
+      "leave_one_out": [
+        {
+          "excluded_unit": "locomo-conv-26",
+          "difference": 0.04916576585590226,
+          "change_from_all": -0.0019944446532817353
+        },
+        {
+          "excluded_unit": "locomo-conv-43",
+          "difference": 0.04520460666787467,
+          "change_from_all": -0.005955603841309327
+        },
+        {
+          "excluded_unit": "locomo-conv-48",
+          "difference": 0.04833701188137948,
+          "change_from_all": -0.0028231986278045166
+        },
+        {
+          "excluded_unit": "locomo-conv-41",
+          "difference": 0.05157839416247597,
+          "change_from_all": 0.00041818365329197274
+        },
+        {
+          "excluded_unit": "locomo-conv-30",
+          "difference": 0.05678488106993562,
+          "change_from_all": 0.005624670560751623
+        },
+        {
+          "excluded_unit": "locomo-conv-50",
+          "difference": 0.04752055174958652,
+          "change_from_all": -0.0036396587595974783
+        },
+        {
+          "excluded_unit": "locomo-conv-42",
+          "difference": 0.05396120289834333,
+          "change_from_all": 0.0028009923891593323
+        },
+        {
+          "excluded_unit": "locomo-conv-44",
+          "difference": 0.0502693434909459,
+          "change_from_all": -0.0008908670182380934
+        },
+        {
+          "excluded_unit": "locomo-conv-47",
+          "difference": 0.05264577429982547,
+          "change_from_all": 0.0014855637906414703
+        },
+        {
+          "excluded_unit": "locomo-conv-49",
+          "difference": 0.05572152697262923,
+          "change_from_all": 0.004561316463445229
+        }
+      ]
+    },
+    {
+      "corpus": "arena",
+      "competitor": "mem0",
+      "paired_units": 20,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.105,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.05,
+      "most_influential_unit": {
+        "excluded_unit": "arena-phys-6",
+        "difference": 0.07543859649122807,
+        "change_from_all": -0.02956140350877193
+      },
+      "leave_one_out_min": 0.07543859649122807,
+      "leave_one_out_max": 0.1280701754385965,
+      "leave_one_out": [
+        {
+          "excluded_unit": "arena-phys-0",
+          "difference": 0.1280701754385965,
+          "change_from_all": 0.02307017543859649
+        },
+        {
+          "excluded_unit": "arena-phys-12",
+          "difference": 0.12368421052631579,
+          "change_from_all": 0.01868421052631579
+        },
+        {
+          "excluded_unit": "arena-phys-4",
+          "difference": 0.09736842105263158,
+          "change_from_all": -0.007631578947368421
+        },
+        {
+          "excluded_unit": "arena-phys-18",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-5",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-10",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-7",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-16",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-1",
+          "difference": 0.10175438596491228,
+          "change_from_all": -0.003245614035087719
+        },
+        {
+          "excluded_unit": "arena-phys-2",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-6",
+          "difference": 0.07543859649122807,
+          "change_from_all": -0.02956140350877193
+        },
+        {
+          "excluded_unit": "arena-phys-8",
+          "difference": 0.07894736842105263,
+          "change_from_all": -0.02605263157894737
+        },
+        {
+          "excluded_unit": "arena-phys-13",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-15",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-9",
+          "difference": 0.12368421052631579,
+          "change_from_all": 0.01868421052631579
+        },
+        {
+          "excluded_unit": "arena-phys-3",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-17",
+          "difference": 0.09736842105263158,
+          "change_from_all": -0.007631578947368421
+        },
+        {
+          "excluded_unit": "arena-phys-14",
+          "difference": 0.07543859649122807,
+          "change_from_all": -0.02956140350877193
+        },
+        {
+          "excluded_unit": "arena-phys-11",
+          "difference": 0.11052631578947368,
+          "change_from_all": 0.005526315789473684
+        },
+        {
+          "excluded_unit": "arena-phys-19",
+          "difference": 0.09298245614035087,
+          "change_from_all": -0.012017543859649123
+        }
+      ]
+    },
+    {
+      "corpus": "arena",
+      "competitor": "langmem",
+      "paired_units": 20,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.006527777777777778,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.05,
+      "most_influential_unit": {
+        "excluded_unit": "arena-phys-6",
+        "difference": -0.028216374269005848,
+        "change_from_all": -0.034744152046783626
+      },
+      "leave_one_out_min": -0.028216374269005848,
+      "leave_one_out_max": 0.03318713450292397,
+      "leave_one_out": [
+        {
+          "excluded_unit": "arena-phys-0",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-12",
+          "difference": 0.020029239766081872,
+          "change_from_all": 0.013501461988304094
+        },
+        {
+          "excluded_unit": "arena-phys-4",
+          "difference": 0.020029239766081872,
+          "change_from_all": 0.013501461988304094
+        },
+        {
+          "excluded_unit": "arena-phys-18",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-5",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-10",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-7",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-16",
+          "difference": 0.03318713450292397,
+          "change_from_all": 0.0266593567251462
+        },
+        {
+          "excluded_unit": "arena-phys-1",
+          "difference": -0.010672514619883042,
+          "change_from_all": -0.01720029239766082
+        },
+        {
+          "excluded_unit": "arena-phys-2",
+          "difference": 0.00029239766081871346,
+          "change_from_all": -0.006235380116959064
+        },
+        {
+          "excluded_unit": "arena-phys-6",
+          "difference": -0.028216374269005848,
+          "change_from_all": -0.034744152046783626
+        },
+        {
+          "excluded_unit": "arena-phys-8",
+          "difference": -0.003654970760233918,
+          "change_from_all": -0.010182748538011696
+        },
+        {
+          "excluded_unit": "arena-phys-13",
+          "difference": 0.012719298245614035,
+          "change_from_all": 0.006191520467836257
+        },
+        {
+          "excluded_unit": "arena-phys-15",
+          "difference": 0.024415204678362574,
+          "change_from_all": 0.017887426900584796
+        },
+        {
+          "excluded_unit": "arena-phys-9",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-3",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-17",
+          "difference": -0.006286549707602339,
+          "change_from_all": -0.012814327485380117
+        },
+        {
+          "excluded_unit": "arena-phys-14",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-11",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        },
+        {
+          "excluded_unit": "arena-phys-19",
+          "difference": 0.006871345029239766,
+          "change_from_all": 0.0003435672514619883
+        }
+      ]
+    },
+    {
+      "corpus": "arena",
+      "competitor": "graphify",
+      "paired_units": 20,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": 0.044583333333333336,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.05,
+      "most_influential_unit": {
+        "excluded_unit": "arena-phys-0",
+        "difference": 0.08201754385964913,
+        "change_from_all": 0.03743421052631579
+      },
+      "leave_one_out_min": 0.011842105263157895,
+      "leave_one_out_max": 0.08201754385964913,
+      "leave_one_out": [
+        {
+          "excluded_unit": "arena-phys-0",
+          "difference": 0.08201754385964913,
+          "change_from_all": 0.03743421052631579
+        },
+        {
+          "excluded_unit": "arena-phys-12",
+          "difference": 0.060087719298245613,
+          "change_from_all": 0.015504385964912281
+        },
+        {
+          "excluded_unit": "arena-phys-4",
+          "difference": 0.04692982456140351,
+          "change_from_all": 0.0023464912280701756
+        },
+        {
+          "excluded_unit": "arena-phys-18",
+          "difference": 0.033771929824561404,
+          "change_from_all": -0.01081140350877193
+        },
+        {
+          "excluded_unit": "arena-phys-5",
+          "difference": 0.04692982456140351,
+          "change_from_all": 0.0023464912280701756
+        },
+        {
+          "excluded_unit": "arena-phys-10",
+          "difference": 0.033771929824561404,
+          "change_from_all": -0.01081140350877193
+        },
+        {
+          "excluded_unit": "arena-phys-7",
+          "difference": 0.04692982456140351,
+          "change_from_all": 0.0023464912280701756
+        },
+        {
+          "excluded_unit": "arena-phys-16",
+          "difference": 0.07324561403508772,
+          "change_from_all": 0.028662280701754386
+        },
+        {
+          "excluded_unit": "arena-phys-1",
+          "difference": 0.04254385964912281,
+          "change_from_all": -0.0020394736842105263
+        },
+        {
+          "excluded_unit": "arena-phys-2",
+          "difference": 0.04035087719298246,
+          "change_from_all": -0.0042324561403508775
+        },
+        {
+          "excluded_unit": "arena-phys-6",
+          "difference": 0.011842105263157895,
+          "change_from_all": -0.03274122807017544
+        },
+        {
+          "excluded_unit": "arena-phys-8",
+          "difference": 0.015350877192982455,
+          "change_from_all": -0.029232456140350877
+        },
+        {
+          "excluded_unit": "arena-phys-13",
+          "difference": 0.04692982456140351,
+          "change_from_all": 0.0023464912280701756
+        },
+        {
+          "excluded_unit": "arena-phys-15",
+          "difference": 0.08201754385964913,
+          "change_from_all": 0.03743421052631579
+        },
+        {
+          "excluded_unit": "arena-phys-9",
+          "difference": 0.07324561403508772,
+          "change_from_all": 0.028662280701754386
+        },
+        {
+          "excluded_unit": "arena-phys-3",
+          "difference": 0.04692982456140351,
+          "change_from_all": 0.0023464912280701756
+        },
+        {
+          "excluded_unit": "arena-phys-17",
+          "difference": 0.0206140350877193,
+          "change_from_all": -0.023969298245614036
+        },
+        {
+          "excluded_unit": "arena-phys-14",
+          "difference": 0.011842105263157895,
+          "change_from_all": -0.03274122807017544
+        },
+        {
+          "excluded_unit": "arena-phys-11",
+          "difference": 0.04692982456140351,
+          "change_from_all": 0.0023464912280701756
+        },
+        {
+          "excluded_unit": "arena-phys-19",
+          "difference": 0.029385964912280703,
+          "change_from_all": -0.015197368421052631
+        }
+      ]
+    },
+    {
+      "corpus": "arena",
+      "competitor": "claude",
+      "paired_units": 20,
+      "invalid_pair_units": [],
+      "rational_point_matches": true,
+      "difference": -0.006666666666666667,
+      "decision_matches": true,
+      "largest_cluster_weight": 0.05,
+      "most_influential_unit": {
+        "excluded_unit": "arena-phys-14",
+        "difference": -0.02456140350877193,
+        "change_from_all": -0.017894736842105262
+      },
+      "leave_one_out_min": -0.02456140350877193,
+      "leave_one_out_max": 0.010526315789473684,
+      "leave_one_out": [
+        {
+          "excluded_unit": "arena-phys-0",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-12",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-4",
+          "difference": 0.0061403508771929825,
+          "change_from_all": 0.012807017543859649
+        },
+        {
+          "excluded_unit": "arena-phys-18",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-5",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-10",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-7",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-16",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-1",
+          "difference": -0.015789473684210527,
+          "change_from_all": -0.009122807017543859
+        },
+        {
+          "excluded_unit": "arena-phys-2",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-6",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-8",
+          "difference": -0.017543859649122806,
+          "change_from_all": -0.01087719298245614
+        },
+        {
+          "excluded_unit": "arena-phys-13",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-15",
+          "difference": 0.010526315789473684,
+          "change_from_all": 0.01719298245614035
+        },
+        {
+          "excluded_unit": "arena-phys-9",
+          "difference": 0.0061403508771929825,
+          "change_from_all": 0.012807017543859649
+        },
+        {
+          "excluded_unit": "arena-phys-3",
+          "difference": 0.010526315789473684,
+          "change_from_all": 0.01719298245614035
+        },
+        {
+          "excluded_unit": "arena-phys-17",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-14",
+          "difference": -0.02456140350877193,
+          "change_from_all": -0.017894736842105262
+        },
+        {
+          "excluded_unit": "arena-phys-11",
+          "difference": -0.007017543859649123,
+          "change_from_all": -0.0003508771929824561
+        },
+        {
+          "excluded_unit": "arena-phys-19",
+          "difference": -0.02456140350877193,
+          "change_from_all": -0.017894736842105262
+        }
+      ]
+    }
+  ],
+  "new_model_calls": 0
+}

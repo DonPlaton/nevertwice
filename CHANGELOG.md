@@ -5,6 +5,56 @@ versions are [semantic](https://semver.org). Dates are UTC.
 
 ## [Unreleased]
 
+### Evidence-integrity review
+
+- Claude transcript ingestion retains string tool results with their call ID and
+  reported error status, instead of keeping only the command. Results are redacted
+  before clipping and encoded within the existing per-message limit. Episodic
+  chunks mark them as tool observations, not user assertions. The global transcript
+  cap is unchanged; a newly visible result-only tail can require extraction where
+  the previous reader discarded it.
+- Near-duplicate similarity no longer authorizes retirement by itself. The writer keeps
+  candidates separate unless matching text and supported metadata can be carried forward;
+  it also refuses a merge that would overflow the combined provenance limit. Existing
+  context caps remain unchanged; retaining previously omitted facts can use more of them.
+- Same-session writes keep changed rule text or prevention instructions as separate notes
+  unless explicitly replaced. Exact retries compare complete generated payloads, including
+  multiline text and case-sensitive identifiers. An inherited prevention is also passed to
+  search publication. Separate notes can add work to optional later consolidation.
+- The same preservation rule now covers other and unknown sessions: a shared title, number
+  or substring cannot replace a different complete payload. Exact same-day sibling repeats
+  reuse their identities. Unrecognized trailing Markdown is preserved rather than discarded.
+- Maintenance protects distinct full payloads before judging or similarity merging. Deferred
+  explicit replacements bind their exact pending targets to both complete assertions; changes
+  or withdrawn permission invalidate that authority. A negative verdict or durable retirement
+  carry consumes it. An interrupted carry can leave both notes for inspection. Maintenance
+  recovers valid forward claims after a failed reverse stamp within its existing judge budget;
+  this can process previously stranded pairs. Hook model calls and context caps are unchanged,
+  but preserving more notes increases storage and can increase write and retrieval work.
+- Exact multi-item session retries recognize generated links without creating duplicate notes.
+  Manual link aliases, anchors, paths and unknown trailing prose are preserved separately.
+- Cache and SQLite publication failures are reported as incomplete writes; saved Markdown and
+  journal evidence are retained. Rebuilds and writes refuse an unreadable or mismatched cache
+  generation, and complete journal records without a final newline are preserved on append.
+- Import and applied migration revert coordinate through the store lock. Revert records its plan
+  and retains note backups and a manifest; failures leave an inspectable pending operation rather
+  than reporting success. A damaged migration ledger is not silently replaced.
+- Recall no longer adds an unmentioned country or transfers a country between unrelated speakers.
+- Episodic chunks preserve speaker statements without inventing another speaker's choices or
+  inferring a current relationship status from parenthood or a past breakup.
+- Automatic extraction mode follows transcript content for built-in and wrapped extractors alike.
+  Only explicit all-domain mode overrides the extractor's off-topic verdict.
+- The QA command imports the environment module it uses to pin sampling temperature.
+- Zero or unusably small SessionStart context budgets now abstain before retrieval instead
+  of emitting a header larger than the requested cap.
+- All-domain episodic evidence is now durable Markdown under `Episodes/`, written atomically
+  before acknowledgment. Rebuilds restore it and preserve legacy cache-only episodes. Growing
+  sessions and colliding session suffixes retain separate evidence. Normal capture adds no
+  model calls; an explicit full rebuild now embeds the evidence it previously discarded.
+- Public artwork and positioning were refreshed. The comparison graphic now reads its historical
+  source table and labels its development sample and pending remeasurement.
+
+
 Two threads. A research programme that ended in **NO-GO** and deleted most of what it built,
 and a review of the engine that has been running in production on the author's machine for
 three months. The review found fifteen defects; a benchmark built to check one of this

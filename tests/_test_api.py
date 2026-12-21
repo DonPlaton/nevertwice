@@ -99,15 +99,17 @@ def test_remember_happy_path_embeds():
 def test_remember_no_embed_when_flag_false():
     with mock.patch.object(m, "acquire_lock", return_value=True), \
          mock.patch.object(m, "release_lock"), \
-         mock.patch.object(m, "slug_project", side_effect=_IDENT), \
+         mock.patch.object(m, "slug_project", return_value="p"), \
          mock.patch.object(m, "_norm_tags", side_effect=_IDENT), \
          mock.patch.object(m, "write_typed_note", return_value="stem"), \
          mock.patch.object(m, "ollama_alive", return_value=True), \
          mock.patch.object(m, "update_embeddings") as ue, \
+         mock.patch.object(m, "register_note_text", wraps=m.register_note_text) as register, \
          mock.patch.object(m, "rebuild_index"), \
          mock.patch.object(m, "git_autocommit"):
         api.remember("t", project="p", embed=False)
     ue.assert_not_called()
+    register.assert_called_once()
 
 
 def test_remember_injection_returns_none():

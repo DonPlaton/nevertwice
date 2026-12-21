@@ -61,6 +61,14 @@ def do_forget(stem: str) -> int:
             print(f"[remember] live note not found: {stem}", file=sys.stderr)
             return 1
         try:
+            cache = m.load_embed_cache()
+            if not m._cache_generation_safe():
+                raise m.CacheWriteUnavailable("Search cache is incomplete")
+        except (m.CacheReadUnavailable, m.CacheWriteUnavailable, OSError):
+            print("[remember] search cache is unavailable; note was not moved. "
+                  "Preserve memory files and inspect the storage before retrying.", file=sys.stderr)
+            return 3
+        try:
             text = fp.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             print(f"[remember] read failed: {e}", file=sys.stderr)
@@ -90,15 +98,22 @@ def do_forget(stem: str) -> int:
                 pass
             print(f"[remember] forget failed (unlink: {e}) - rolled back", file=sys.stderr)
             return 1
-        cache = m.load_embed_cache()
-        if cache.pop(stem, None) is None or m.save_embed_cache(cache, delete=[stem]):   # B3
-            m.sync_scale_index(delete=[stem])     # drop from the SQLite index too (C2/C3)
+        search_ok = False
+        try:
+            if cache.pop(stem, None) is None or m.save_embed_cache(cache, delete=[stem]):
+                search_ok = m.sync_scale_index(delete=[stem]) is not False
+        except (m.CacheReadUnavailable, OSError):
+            pass
         try:
             m._unregister_slug(stem)          # keep the grounding cache honest (audit A16,
         except Exception:                     # mirrors supersede_note - was missing here)
             pass
         m.rebuild_index()
         m.git_autocommit()
+        if not search_ok:
+            print("[remember] note retired, but search index update is incomplete; "
+                  "preserve the memory files and inspect the storage before retrying.", file=sys.stderr)
+            return 3
         print(f"[remember] forgotten → {folder}/Superseded/{dest_fp.name}")
         return 0
     finally:

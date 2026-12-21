@@ -139,7 +139,7 @@ def test_absorb_carries_the_principle_forward() -> None:
             "principle": CLEAN_PRINCIPLE}
     stem1 = m.write_typed_note("Patterns", item1, "demo_proj", "2026-09-23", ["gpu"], "pattern",
                                session_stem_=sid)
-    item2 = {"title": "cap batch size", "description": "capped the batch even more"}
+    item2 = {"title": "cap batch size", "description": "capped the batch even more", "supersedes": "cap batch size"}
     stem2 = m.write_typed_note("Patterns", item2, "demo_proj", "2026-09-23", ["gpu"], "pattern",
                                session_stem_=sid)
     check("the absorb rewrote the SAME note (same stem)", stem1 == stem2, f"{stem1} / {stem2}")
@@ -207,7 +207,7 @@ def test_mutation_dropping_the_absorb_carry_loses_the_principle() -> None:
     saved = m._ABSORB_CARRY_FIELDS
     m._ABSORB_CARRY_FIELDS = tuple(k for k in saved if k != "principle")
     try:
-        item2 = {"title": "cap batch size", "description": "capped the batch, refreshed"}
+        item2 = {"title": "cap batch size", "description": "capped the batch, refreshed", "supersedes": "cap batch size"}
         stem2 = m.write_typed_note("Patterns", item2, "demo_proj", "2026-09-23", ["gpu"],
                                    "pattern", session_stem_=sid)
         text = _note_text(stem2)

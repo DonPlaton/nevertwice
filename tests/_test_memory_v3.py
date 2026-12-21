@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -119,14 +120,28 @@ s2 = m.write_typed_note("Mistakes", {"title": "Cuda OOM", "description": "d2",
                         ["t"], "mistake")
 mist = m.VAULT / "Mistakes"
 check("newer note live", (mist / f"{s2}.md").exists())
-# K8: "d2" against "d1" is not proven the same fact by the item alone, so the older note is not
-# retired on the spot - it stays live beside the new one, stamped contested, until the sleep-time
-# judge rules; the interval closes at sleep, not on a presumption
+# Distinct payloads stay active when the newer item has no replacement authority.
 check("K8: older note stays live and is stamped contested",
       (mist / f"{s1}.md").exists() and m._read_frontmatter_file(mist / f"{s1}.md").get("contested") == [s2])
 import consolidate_memory as cm   # noqa: E402
-adj = cm.adjudicate_contested(apply=True, has_llm=True, judge=lambda *a, **k: True)
-check("the judge's `replaces` retires the older note", adj["replaces"] == 1)
+with patch.object(cm.m, "_same_fact_verdict", return_value=True) as judge:
+    cm.adjudicate_contested(apply=True, has_llm=True)
+check("the judge is not called on an unauthorized distinct payload", not judge.called)
+check("the distinct older and newer payloads are still live",
+      (mist / f"{s1}.md").exists() and (mist / f"{s2}.md").exists())
+
+sandbox()
+mist = m.VAULT / "Mistakes"
+s1 = m.write_typed_note("Mistakes", {"title": "Cuda OOM old rollback", "description": "d1",
+                                     "prevention": "p1"}, "proj", "2026-05-01",
+                        ["t"], "mistake")
+with patch.object(m, "EXPLICIT_RETIRE", "judge"):
+    s2 = m.write_typed_note("Mistakes", {"title": "Cuda OOM audited rollback", "description": "d2",
+                                         "prevention": "p2", "supersedes": "Cuda OOM old rollback"},
+                            "proj", "2026-05-09", ["t"], "mistake")
+    check("an authorized claim is deferred until the judge", (mist / f"{s1}.md").exists())
+    adj = cm.adjudicate_contested(apply=True, has_llm=True, judge=lambda *a, **k: True)
+check("the judge's `replaces` retires the explicitly named older note", adj["replaces"] == 1)
 check("older note moved to Superseded/", (mist / "Superseded" / f"{s1}.md").exists())
 check("older note removed from live folder", not (mist / f"{s1}.md").exists())
 _sup_text = (mist / "Superseded" / f"{s1}.md").read_text(encoding="utf-8")
@@ -587,6 +602,12 @@ try:
         {"stem": "s-dec", "ntype": "decision", "title": "use amp", "project": "proj"},
         {"stem": "s-extra", "ntype": "pattern", "title": "pin memory", "project": "proj"},
     ]
+    for _hit in _pool:
+        _dir = m.VAULT / m.TYPE_FOLDER[_hit["ntype"]]
+        _dir.mkdir(parents=True, exist_ok=True)
+        (_dir / f"{_hit['stem']}.md").write_text(
+            m.fm_block({"project": "proj", "type": _hit["ntype"]}) +
+            "\n\n# " + _hit["title"] + "\n\nbody\n", encoding="utf-8")
 
     def _run(prompt, sid="sidA"):
         buf = _io.StringIO()
@@ -680,6 +701,12 @@ check("unknown tool errors", "error" in _sent[0] and _sent[0]["error"]["code"] =
 
 # memory_search tool over a sandbox cache (lexical path, GPU forced down)
 sandbox()   # dead store removed (d unused here)
+_mcp_folder = m.VAULT / "Mistakes"
+_mcp_folder.mkdir(parents=True, exist_ok=True)
+(_mcp_folder / "2026-05-01-proj-mistake-cuda-oom.md").write_text(
+    m.fm_block({"project": "proj", "type": "mistake"}) +
+    "\n\n# cuda oom\n\nVRAM exhausted on subprocess spawn\n\n**Prevention:** reuse workers\n",
+    encoding="utf-8")
 m.save_embed_cache({
     "2026-05-01-proj-mistake-cuda-oom": {
         "vec": [0.1], "ntype": "mistake", "project": "proj", "title": "cuda oom",
@@ -781,6 +808,12 @@ try:
 
     # search_core integration: rerank=True invokes the judge and reorders
     sandbox()   # dead store removed (d unused here)
+    _rerank_folder = m.VAULT / "Patterns"
+    _rerank_folder.mkdir(parents=True, exist_ok=True)
+    for _title in ("aaa", "bbb"):
+        (_rerank_folder / f"2026-05-01-proj-pattern-{_title}.md").write_text(
+            m.fm_block({"project": "proj", "type": "pattern"}) +
+            "\n\n# " + _title + "\n\nretry logic\n", encoding="utf-8")
     m.save_embed_cache({
         "2026-05-01-proj-pattern-aaa": {"vec": [0.1], "ntype": "pattern", "project": "proj",
                                         "title": "aaa", "desc": "retry logic", "recurrence": 1},

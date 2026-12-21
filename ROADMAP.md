@@ -9,16 +9,15 @@ shipped feature reappears as an open promise.
 
 ## Blocked on the maintainer
 
-- **PyPI release of 3.0.0.** PyPI still serves 2.2.1, so `pip install nevertwice` does not
-  get what the README documents. 3.0.0 is the release version: the tree on this branch, tagged,
-  with the attention-native write and read paths. It skips the two tags in between: neither
-  reached PyPI, and both have been superseded.
-  **Today:** the version is bumped and the whole release path is built and rehearsed -
-  `release.yml` builds once, installs the artifact into a clean environment on three operating
-  systems, checks every console entry point, emits an SBOM and checksums, and attests
-  provenance. What remains is not code: a `pypi` environment on this repository and a
-  Trusted Publishing registration for the `nevertwice` project, which only the maintainer's
-  PyPI account can create.
+- **Publish the reviewed evidence-integrity fixes.** Run the final regression and package
+  gates, review the release notes, then publish a patch release and test the actual PyPI artifact.
+  **Today:** 3.0.0 is published: the [distribution smoke run](https://github.com/DonPlaton/nevertwice/actions/runs/40387746391)
+  installed it from PyPI and passed on Linux, Windows and macOS. The subsequent
+  [release review](docs/RELEASE_REVIEW.md) found unsupported fact annotations and extractor-dependent
+  mode selection. Their fixes and the revised public assets are local changes pending release;
+  the historical pilot must be remeasured on the repaired engine before supporting new claims.
+  This unblocks when the maintainer approves the verified patch and triggers the existing
+  Trusted Publishing release workflow.
 
 ## Near term
 

@@ -43,8 +43,8 @@ _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 #: own output again on every re-mine.
 _NOT_ANNOTATED = r"(?!\s*\[[^\]]+\])"
 
-_YESTERDAY_RE = re.compile(r"\b(yesterday)\b" + _NOT_ANNOTATED, re.I)
-_TOMORROW_RE = re.compile(r"\b(tomorrow)\b" + _NOT_ANNOTATED, re.I)
+_YESTERDAY_RE = re.compile(r"\b((?:day\s+before\s+)?yesterday)\b" + _NOT_ANNOTATED, re.I)
+_TOMORROW_RE = re.compile(r"\b((?:day\s+after\s+)?tomorrow)\b" + _NOT_ANNOTATED, re.I)
 _AGO_RE = re.compile(r"\b(\d+)\s+(day|days|week|weeks)\s+ago\b" + _NOT_ANNOTATED, re.I)
 
 #: A6.5 - calendar phrases whose answer is a weekday, a month name or a year rather than a day.
@@ -73,7 +73,8 @@ MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July", "
 def resolve_relative_dates(text: str, anchor_date: str | None) -> str:
     """`text` with relative phrases resolved against `anchor_date`.
 
-    Day offsets (`yesterday`, `tomorrow`, `N days|weeks ago`) resolve to a full ISO day; A6.5
+    Day offsets (`yesterday`, `tomorrow`, their `day before/after` compounds,
+    `N days|weeks ago`) resolve to a full ISO day; A6.5
     adds `last|next <weekday>` (the nearest such weekday strictly past the anchor, as ISO),
     `last|next month` (`[March 2023]`), `last|next year` and `N years ago` (`[2022]`).
 
@@ -95,10 +96,19 @@ def resolve_relative_dates(text: str, anchor_date: str | None) -> str:
     except ValueError:
         return text                              # 2023-02-30: shaped like a date, is not one
 
-    out = _YESTERDAY_RE.sub(
-        lambda m: f"{m.group(1)} [{(base - timedelta(days=1)).isoformat()}]", text)
-    out = _TOMORROW_RE.sub(
-        lambda m: f"{m.group(1)} [{(base + timedelta(days=1)).isoformat()}]", out)
+    def _relative_day(match: "re.Match", direction: int) -> str:
+        phrase = match.group(1)
+        days = 2 if phrase.lower().startswith("day") else 1
+        try:
+            target = base + timedelta(days=direction * days)
+        except OverflowError:
+            # Preserve an unrepresentable whole phrase; never fall back to its
+            # inner yesterday/tomorrow and silently attach a different date.
+            return match.group(0)
+        return f"{phrase} [{target.isoformat()}]"
+
+    out = _YESTERDAY_RE.sub(lambda match: _relative_day(match, -1), text)
+    out = _TOMORROW_RE.sub(lambda match: _relative_day(match, 1), out)
 
     def _ago(m: "re.Match") -> str:
         n = int(m.group(1))

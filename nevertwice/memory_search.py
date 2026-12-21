@@ -14,7 +14,6 @@ back to lexical token overlap over the cached note text (audit H5).
 """
 import json
 import math
-import re
 import sys
 from pathlib import Path
 
@@ -26,8 +25,10 @@ except Exception:
 sys.path.insert(0, str(Path(__file__).parent))
 try:
     from . import memory_hook as m
+    from . import evidence as _evidence
 except ImportError:                 # run as a script, not as a package
     import memory_hook as m
+    import evidence as _evidence
 import reranker_ce as _ce          # opt-in trained cross-encoder (lazy heavy deps)
 
 # Adaptive abstention lives in the core (memory_hook._low_confidence) so the CLI and the
@@ -55,24 +56,9 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-#: A6.7 - TRIZ separation by condition. An `[Assistant context]` chunk is indexed at a lower
-#: confidence and marked "hypothetical/suggestion ONLY" (`_engine_cards`), because the A6
-#: failure this store exists to avoid is the assistant's own advice read back as the speaker's
-#: fact. But it is still the ONLY evidence for a session where just the assistant spoke, and
-#: it is the RIGHT evidence when the question itself asks what was suggested. So the exclusion
-#: is CONDITIONAL on the query: a question about assistant suggestions/hypotheticals keeps
-#: them; a factual question drops them whenever the store also holds confirmed entries.
-_HYPOTHETICAL_QUERY_RE = re.compile(
-    r"\b(assistant|suggest\w*|recommend\w*|hypothetic\w*|option\w*|advice|advis\w*|"
-    r"estimat\w*|explain\w*|propos\w*|what if|could i|should i)\b",
-    re.I,
-)
-
-
-def _is_hypothetical_entry(r: dict) -> bool:
-    """True for a cache entry whose text is assistant context / an unconfirmed suggestion."""
-    desc = str(r.get("desc", "") or r.get("description", ""))
-    return "[Assistant context" in desc or "[Hypothetical / Assistant suggestion]" in desc
+# Historical private names remain available; the policy is shared with hook retrieval.
+_HYPOTHETICAL_QUERY_RE = _evidence.ASSISTANT_QUERY_RE
+_is_hypothetical_entry = _evidence.is_hypothetical_entry
 
 
 def _query_tokens(query: str) -> set:
@@ -88,7 +74,7 @@ def _query_tokens(query: str) -> set:
     if "statu" in out and ("relationship" in out or "marit" in out):
         out |= {"singl", "breakup"}
     if "move" in out and any(w in (query or "").lower() for w in ("where", "from")):
-        out |= {"countri", "sweden"}
+        out.add("countri")
     return out
 
 
@@ -100,12 +86,12 @@ def _linked(stem: str, ntype: str, limit: int = 6) -> list[str]:
     return m._note_links(stem, ntype)[:limit]
 
 
-def _as_result(h: dict, low: bool) -> dict:
-    """An index_sqlite hit → the search_core result shape (adds low_confidence)."""
-    return {"score": h.get("score", 0.0), "ntype": h.get("ntype"),
-            "project": h.get("project"), "title": h.get("title"),
-            "stem": h.get("stem"), "description": h.get("description", ""),
-            "prevention": h.get("prevention", ""), "low_confidence": low}
+def _as_result(h: dict, low: bool, record: dict) -> dict:
+    """Keep the index score while serving the current eligible cache payload."""
+    return {"score": h.get("score", 0.0), "ntype": record.get("ntype"),
+            "project": record.get("project"), "title": record.get("title"),
+            "stem": h.get("stem"), "description": record.get("desc", ""),
+            "prevention": record.get("prevention", ""), "low_confidence": low}
 
 
 def _lex_overlap(qtok: set, r: dict, s: str) -> float:
@@ -117,7 +103,8 @@ def _lex_overlap(qtok: set, r: dict, s: str) -> float:
     return (ov / ((len(qtok) ** 0.5) or 1.0) + m._recur_boost(r)) if ov else 0.0
 
 
-def _lexical_only(query: str, project: str | None, k: int, cache: dict) -> list[dict]:
+def _lexical_only(query: str, project: str | None, k: int, cache: dict,
+                  *, excluded_count: int = 0) -> list[dict]:
     """Pure lexical recall for a store with no usable embeddings (#32) - so a user
     who never ran an embedder (no Ollama, no cloud key) still gets recall instead of
     nothing. Prefers the SQLite FTS5 index (bm25, scales, indexes text-only notes);
@@ -126,9 +113,12 @@ def _lexical_only(query: str, project: str | None, k: int, cache: dict) -> list[
     try:
         idx = m._scale_index()
         if idx:
-            hits, mode = idx.search(query, project or None, k)
+            # Rejected assistant rows must not consume the requested result count.
+            # The cache is the index's authority and already holds the eligible scope.
+            hits, mode = idx.search(query, project or None, k + excluded_count)
             if hits and "lexical" in mode:
-                out = [_as_result(h, True) for h in hits]
+                out = [_as_result(h, True, cache[h["stem"]])
+                       for h in hits if h.get("stem") in cache][:k]
                 qtok = _query_tokens(query)
                 for h in out:
                     # bm25 on a tiny corpus is legitimately ~0 - floor it with the token-overlap
@@ -137,7 +127,8 @@ def _lexical_only(query: str, project: str | None, k: int, cache: dict) -> list[
                         h["score"] = round(_lex_overlap(qtok, {
                             "title": h["title"], "desc": h["description"],
                             "prevention": h["prevention"]}, h["stem"]), 3)
-                return out
+                if out:
+                    return out
     except Exception:
         pass
     qtok = _query_tokens(query)
@@ -206,31 +197,29 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     # exactly the repo-name shapes slug_project rewrites (review 2026-08 C2). Every
     # search surface (CLI, MCP, api.recall) funnels through here.
     project = m.slug_project(project) if project else None
-    cache = m.load_embed_cache()
-    has_any = any(isinstance(r, dict) and isinstance(r.get("vec"), list)
-                  for r in cache.values())
-    cands = [(s, r) for s, r in cache.items()
-             if isinstance(r, dict) and isinstance(r.get("vec"), list)
-             and (not project or r.get("project") == project)]
-    # A6.7 (TRIZ: separation by condition): assistant context is not a fact, but it is the
-    # only evidence for an assistant-only store and the wanted evidence when the question
-    # asks what was suggested. So drop it only when the query is NOT about suggestions /
-    # hypotheticals AND the store holds at least one confirmed entry to answer from.
-    if cands and not _HYPOTHETICAL_QUERY_RE.search(query or ""):
-        _confirmed = [(s, r) for s, r in cands if not _is_hypothetical_entry(r)]
-        if _confirmed:
-            cands = _confirmed
+    scoped = [(s, r) for s, r in m.load_embed_cache().items()
+              if isinstance(r, dict) and (not project or r.get("project") == project)]
+    eligible = _evidence.select_candidates(scoped, query)
+    excluded_count = len(scoped) - len(eligible)
+    cache = dict(eligible)
+    def with_context(hits):
+        return m._complete_episode_context(
+            hits, query, project, k, candidates=cache,
+            allow_assistant_fallback=bool(scoped) and all(
+                _evidence.is_hypothetical_entry(row) for _, row in scoped))
+
+    cands = [(s, r) for s, r in eligible if isinstance(r.get("vec"), list)]
     if not cands:
         # No embedded vectors for this filter. Before giving up, try a pure lexical
         # answer - the FTS5 index covers text-only notes (#32), so a no-embedder user
         # gets recall, not silence. Only fall through to the embed-rebuild hint when
         # lexical also finds nothing.
-        lex = _lexical_only(query, project, k, cache)
+        lex = _lexical_only(query, project, k, cache, excluded_count=excluded_count)
         has_notes = bool(lex) or any(isinstance(r, dict) and (not project or r.get("project") == project)
                                      for r in cache.values())
         SEARCH_STATS["recall_degraded" if has_notes else "recall_empty_store"] += 1
         if lex:
-            return m.pair_siblings(lex, attach=True), "lexical (no embedder)"
+            return with_context(m.pair_siblings(lex, attach=True)), "lexical (no embedder)"
         # "nothing embedded at all" ≠ "this project has no notes" - don't tell the
         # user to rebuild a perfectly good index when a filter just missed (audit A14).
         # 'empty-project' only when a project FILTER was given: with no filter a
@@ -302,20 +291,10 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     # programmatic caller (integrations, custom agents) otherwise can't tell these are
     # nearest-but-weak matches the hook would not auto-inject (audit 2026-06-18).
     low_conf = "low-confidence" in mode
-    _hc_val = None
-    for _cs, _cr in cands:
-        _mh = re.search(r"\bhome country,\s*([A-Z][a-zA-Z]{2,20})\b", str(_cr.get("desc", "")))
-        if _mh:
-            _hc_val = _mh.group(1)
-            break
-
     def _mk(sc, s, r, lc):
-        desc = r.get("desc", "")
-        if _hc_val and "home country" in desc.lower() and _hc_val.lower() not in desc.lower():
-            desc = re.sub(r"\b(home country)\b(?!\s*\[)", f"\\1 [{_hc_val}]", desc, flags=re.I)
         return {"score": round(sc, 3), "ntype": r.get("ntype"),
                 "project": r.get("project"), "title": r.get("title"), "stem": s,
-                "description": desc, "prevention": r.get("prevention", ""),
+                "description": r.get("desc", ""), "prevention": r.get("prevention", ""),
                 "low_confidence": lc}
     # K8 layer 2 / F12 (xhigh review): fold BEFORE the `[:pool]` cut, over a window at least
     # 2*pool wide - folding after the cut can never see a sibling just outside it, and every
@@ -365,7 +344,7 @@ def search_core(query: str, project: str | None = None, k: int = 10,
         results = m.rerank_notes(query, results, k=k, project=project)
         SEARCH_STATS["rerank_calls"] += 1
         mode += " + rerank"
-    return results, mode
+    return with_context(results), mode
 
 
 def main():
@@ -469,8 +448,14 @@ def main():
             print(f"  {m.TYPE_ICON.get(r['ntype'], '·')} {r['title']}  ({span})  {r['stem']}")
         return
 
-    top, mode = search_core(query, project, k, rerank=("--rerank" in flags) or None,
-                            xrerank=("--xrerank" in flags) or None)
+    try:
+        top, mode = search_core(query, project, k, rerank=("--rerank" in flags) or None,
+                                xrerank=("--xrerank" in flags) or None)
+    except m.CacheReadUnavailable:
+        if "--json" in flags:
+            print("[]")
+        print("Memory cache temporarily unavailable. Retry shortly.", file=sys.stderr)
+        sys.exit(75)
     if "--expand-relations" in flags and top:        # Phase 2b: relation-aware expansion
         top = top + m.relation_expand(top, project, max_add=k)
     if mode == "empty":

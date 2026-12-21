@@ -957,7 +957,12 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
         _from = 0
         if isinstance(prior, dict) and isinstance(prior.get("bytes"), int):
             _from = max(0, int(prior["bytes"]))
-        parsed = read_transcript(transcript_path, from_byte=_from)
+        native = (agent == DEFAULT_AGENT
+                  and trigger in ("SessionEnd", "PreCompact", "sweep_unprocessed", "process_now")
+                  and os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower() != "all")
+        parsed = read_transcript(
+            transcript_path, from_byte=_from, include_source_fragments=native,
+            source_root=_project_dir_for_cwd(cwd) if native else None)
     if not parsed["body"]:
         log(f"Empty transcript for {session_id[:8]} - marked, nothing to extract")
         mark_processed(processed_db, session_id, transcript_path)
@@ -969,10 +974,8 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
         MAX_TRANSCRIPT_CHARS,
     )
     # A6.1/A6.2: the memory domain this session belongs to, and the day its relative dates
-    # resolve against. For an INGESTED text the classification reads the caller's own body; for
-    # a transcript read from disk it reads the reconstructed prompt text, whose
-    # `Working directory:` header is a code marker - so the hook path stays in code mode and an
-    # existing coding store keeps the prompt it was measured with.
+    # resolve against. Classify the dialogue for BOTH raw and file ingestion. Our own
+    # `Working directory:` prompt frame is not evidence that a personal session is code.
     # `NEVERTWICE_EXTRACT_MODE=all` overrides both readings (modes.resolve_mode) - that is how a
     # personal store turns the all-domain path on without waiting for a regex to agree.
     _modes = _sibling("modes")
@@ -980,14 +983,7 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     _dt = _parse_iso(parsed.get("timestamp"))
     _session_day = (_dt or datetime.now()).strftime("%Y-%m-%d")
     _raw_mode_env = os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower()
-    _is_real_gen = Path(getattr(getattr(generate_json, "__code__", None), "co_filename", "")).name == "_engine_store.py"
-    if _raw_mode_env in ("code", "all"):
-        _ext_mode = _raw_mode_env
-    elif _is_real_gen and transcript_text is not None:
-        _ext_mode = "all"
-    else:
-        _ext_mode = _modes.resolve_mode(
-            None, parsed["body"] if transcript_text is not None else transcript_full)
+    _ext_mode = _modes.resolve_mode(None, body)
     #: The extractor is shown the RESOLVED dates ("yesterday [2023-05-19]"), so it can write an
     #: absolute day without inventing one. `facts_source` below stays the transcript as the user
     #: wrote it: an annotation this pass added must never be harvestable as a "verbatim" literal.
@@ -1007,7 +1003,7 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     # ("I now work as a logistics coordinator") and the extractor has to see the earlier
     # note to update or supersede it instead of filing a second copy. The extra scan is
     # over an already-cached per-project index, and the coding path keeps the day window.
-    _all_domain = _ext_mode == "all" and (_is_real_gen or _raw_mode_env == "all")
+    _all_domain = _ext_mode == "all"
     existing = collect_existing_titles(
         project_hint, for_date=None if _all_domain else _session_day)
 
@@ -1015,7 +1011,7 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     # later instruction outranks the earlier project-relevance rule - and is exactly "" in code
     # mode, where the prompt stays byte-for-byte the one every existing store was measured with.
     _brain_block = _brain_prompt_block()
-    _mode_rubric = _modes.mode_prompt_rubric(_ext_mode) if (_is_real_gen or _raw_mode_env == "all") else ""
+    _mode_rubric = _modes.mode_prompt_rubric(_ext_mode)
     if _mode_rubric:
         _brain_block = f"{_brain_block}{_mode_rubric}" if _brain_block else _mode_rubric
     prompt = EXTRACTION_PROMPT.format(
@@ -1030,7 +1026,7 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
         principle_rubric=_principle_prompt_rubric(),   # A1 (Q5): "" unless PRINCIPLE_FIELD is on
         principle_schema=_principle_schema_field(),    # A1 (Q5): the matching schema-line suffix
     )
-    if _ext_mode == "all" and (_is_real_gen or _raw_mode_env == "all"):
+    if _ext_mode == "all":
         prompt = prompt.replace(
             "  - false - offtopic: an unrelated question, personal troubleshooting (games, OS, hardware\n"
             "            off-topic), a different project, a model switch, an empty dialog. THEN return\n"
@@ -1107,8 +1103,7 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     # yield sample; tests/_test_extraction_retry.py: `off_topic` accounting and
     # `capture_session`'s `relevant`). Overriding under `auto` would silently rewrite that
     # contract in the tests' own workload - a test change, which is not this change's to make.
-    if (_ext_mode == "all" and not relevant
-            and (_is_real_gen or _raw_mode_env == "all")):
+    if _ext_mode == "all" and not relevant and _raw_mode_env == "all":
         relevant = True
         log("All-domain mode: extractor said offtopic - facts kept")
     # B4 (premortem N2): the yield of every relevant, non-trivial session whose extraction
@@ -1160,7 +1155,9 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
             # verbatim substring of THIS session, then appended to the description so the note,
             # the embedding and every reader keep it - a paraphrase is not a substring and vanishes.
             if isinstance(item, dict):
-                _vf = _note_facts(item, facts_source)
+                # General dialogue keeps explicitly named literals. Code regexes
+                # otherwise turn prose such as "make pottery gifts" into facts.
+                _vf = _note_facts(item, facts_source, harvest=_ext_mode != "all")
                 if _vf:
                     item["description"] = _append_facts(item.get("description", ""), _vf)
                 # A6.2: every note says the day it was said, from the SESSION's date rather than
@@ -1249,29 +1246,43 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
             log(f"Episodic index skipped ({type(e).__name__}: {e})")
             _ep_chunks = []
         _ep_tail = re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))[-6:] or "sess"
-        _ep_asst_n = 0
+        _ep_records = []
         for _ep_idx, _ep_chunk in enumerate(_ep_chunks):
             if not _ep_chunk.strip():
                 continue
-            if "Speaker:" in _ep_chunk:
-                new_notes.append((
+            if _ep_chunk.startswith(f"[Date: {date} | Speaker:"):
+                _ep_records.append((
                     f"episode-{date}-{_ep_tail}-{_ep_idx}", "pattern", project,
                     f"Episode {date} {_ep_tail}-{_ep_idx}",
                     redact_secrets(_ep_chunk), "", 0.9))
-            elif "[Assistant context]" in _ep_chunk and _ep_asst_n < 1:
-                _ep_asst_n += 1
+            elif _ep_chunk.startswith(f"[Date: {date}] [Assistant context]"):
                 _assistant_desc = redact_secrets(_ep_chunk.replace(
                     "[Assistant context]",
                     "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
                     "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
-                    "otherwise treat as unprovided/unanswerable]"))
-                new_notes.append((
+                    "otherwise treat as unprovided/unanswerable]", 1))
+                _ep_records.append((
                     f"episode-{date}-{_ep_tail}-{_ep_idx}", "pattern", project,
                     f"Episode {date} {_ep_tail}-{_ep_idx}",
                     _assistant_desc, "", 0.55))
 
+        # Episodic text is canonical evidence, not a disposable cache. Publish it
+        # before indexing/mark_processed; a failed source write must remain retryable.
+        # No prompt, chunk text or embedding input changes on ordinary capture.
+        if _ep_records:
+            new_notes.extend(_sibling("episodic_store").persist(
+                VAULT, session_id, project, _ep_records, load_embed_cache()))
+
+    fragments = parsed.get("source_fragments")
+    if relevant and _ext_mode == "code" and fragments:
+        new_notes.extend(_sibling("episodic_store").persist_source_fragments(
+            VAULT, session_id, project, fragments, session_note=sess_stem))
+
     if new_notes:
-        update_embeddings(new_notes)
+        if update_embeddings(new_notes) is False:
+            raise CacheWriteUnavailable(
+                "Memory notes were saved, but search index publication is incomplete; "
+                "preserve the memory files and inspect the storage before retrying.")
 
     # distil the structured project card from this session's writes (audit I-15).
     # Runs whenever the session was project-relevant - independent of whether a
@@ -1414,6 +1425,9 @@ def sweep_unprocessed(processed_db: dict,
             if process_session(sid, cwd, str(jl), "sweep_unprocessed",
                                processed_db, run_log=run_log):
                 n += 1
+        except CacheWriteUnavailable as e:
+            log(f"Sweep stopped after incomplete search publication: {e}")
+            break
         except Exception as e:
             # a write crash must not abort the sweep or silently lose the session
             # - un-mark so it retries next run instead (audit B18)
@@ -1522,5 +1536,3 @@ def write_status(event: str, trigger: str, sessions_processed: list[dict],
     lines += ["--- History ---", *history, ""]
     write_atomic(STATUS_FILE, "\n".join(lines))
     log(f"Status written: {STATUS_FILE.name}")
-
-

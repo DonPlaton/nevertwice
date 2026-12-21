@@ -58,6 +58,9 @@ except ImportError:                 # run as a script, not as a package
     import lenses as _lenses
 import emit as _emit
 
+CacheReadUnavailable = m.CacheReadUnavailable
+CacheWriteUnavailable = m.CacheWriteUnavailable
+
 
 def recall(query: str, project: str | None = None, k: int = 5,
            *, rerank: bool = False, xrerank: bool | None = None,
@@ -66,6 +69,7 @@ def recall(query: str, project: str | None = None, k: int = 5,
     `score, ntype, project, title, stem, description, prevention`. Empty list
     when nothing is embedded or matches. Semantic (embedding cosine) with a GPU-free
     lexical fallback when Ollama is busy; `rerank=True` adds an opt-in cloud rerank.
+    Raises `CacheReadUnavailable` when a required cache read cannot be admitted.
 
     There are TWO rerankers and only one of them is off by default. `xrerank` is the trained
     cross-encoder (bge-reranker-v2-m3): left as None it resolves through `reranker_ce.enabled()`,
@@ -581,7 +585,9 @@ def remember(title: str, *, project: str, type: str = "pattern",
     """Write one typed memory note and return its stem, or None if it was rejected
     as a prompt-injection payload. `type` ∈ {pattern, mistake, decision}. Embeds
     immediately when the embedder is free (so it is recallable at once); otherwise
-    the note is written and folded into semantic recall on the next embed run.
+    the note is immediately available to lexical recall and folded into semantic
+    recall on the next embed run. `embed=False` explicitly skips model work while
+    still registering the text for immediate search.
     `entities` (tools/concepts/files) feed the entity knowledge graph.
 
     Raises ValueError on bad arguments and RuntimeError if the vault lock is busy."""
@@ -634,7 +640,8 @@ def remember_lessons_aligned(lessons, *, project: str, embed: bool = True) -> li
         valid.append((i, typ, title, ln))
     if not valid:
         return [None] * len(lessons)
-    if not m.acquire_lock(timeout_s=60):
+    already_owned = m.holds_lock()
+    if not already_owned and not m.acquire_lock(timeout_s=60):
         raise RuntimeError("vault busy (lock held by another process) - try again")
     try:
         date = datetime.now().strftime("%Y-%m-%d")
@@ -655,15 +662,23 @@ def remember_lessons_aligned(lessons, *, project: str, embed: bool = True) -> li
                 written.append(stem)
                 embed_recs.append((stem, typ, proj, title,
                                    item["description"], item["prevention"]))
-        if embed and embed_recs:
+        if embed_recs:
             # vectors when an embedder is up, else text-only (still FTS-recallable, #32)
-            m.update_embeddings(embed_recs)
+            if embed:
+                indexed = m.update_embeddings(embed_recs)
+            else:
+                indexed = m.register_note_text(embed_recs)
+            if indexed is False:
+                raise m.CacheWriteUnavailable(
+                    "Memory notes were saved, but search index publication is incomplete; "
+                    "preserve the memory files and inspect the storage before retrying.")
         if written:
             m.rebuild_index()
             m.git_autocommit()
         return out
     finally:
-        m.release_lock()
+        if not already_owned:
+            m.release_lock()
 
 
 def remember_lessons(lessons, *, project: str, embed: bool = True) -> list[str]:
@@ -692,7 +707,8 @@ def capture_session(text: str, *, project: str | None = None,
     full ISO timestamp) says when the session happened - an importer of old transcripts
     places its facts in time, and `as_of` can then answer for that time; default today.
     Needs an LLM backend (cloud key or local Ollama); raises RuntimeError if none is
-    reachable or the vault lock is busy, ValueError on empty text or a malformed date."""
+    reachable or the vault lock is busy, ValueError on empty text or a malformed date.
+    Raises `CacheReadUnavailable` when a required cache read cannot be admitted."""
     if not text or not text.strip():
         raise ValueError("empty transcript text")
     if date is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}(T\S+)?", date):

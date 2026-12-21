@@ -37,6 +37,7 @@ Pipeline per session:
 import importlib
 import json
 import math
+import operator
 import os
 import re
 import sys
@@ -647,9 +648,9 @@ RETRIEVAL_DIVERGENCE = max(0.0, min(1.0, env_float("NEVERTWICE_DIVERGENCE", 0)))
 # Short embed timeout for interactive retrieval: fail fast to lexical when the
 # GPU is busy instead of stalling SessionStart up to EMBED_TIMEOUT (audit H5).
 RETRIEVAL_EMBED_TIMEOUT = env_int("NEVERTWICE_RETRIEVAL_EMBED_TIMEOUT", 5)
-# Above this many candidates, retrieval FTS-prefilters to the top-N lexical matches
-# before cosine, so one huge project can't stall a prompt with a full brute-force
-# scan (improvement P1). Smaller projects keep an exact full scan - no recall loss.
+# Above this count, the legacy candidate path uses FTS before cosine. Cross-project,
+# universal and supplied-cache selection retain that path. Same-project hooks without
+# a supplied cache scan a packed full scope so lexical misses cannot hide evidence.
 RETRIEVAL_PREFILTER_LIMIT = env_int("NEVERTWICE_PREFILTER_LIMIT", 600)
 # Cross-project transfer (I-7 → Q5/A4, the principle layer): surface a few lessons from OTHER
 # projects that are highly relevant. Three modes, in the SAME variable that used to be a plain
