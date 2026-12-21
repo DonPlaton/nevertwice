@@ -703,11 +703,17 @@ def main():
             return
 
         # Fail loudly if the extraction LLM is unreachable instead of silently
-        # dropping the session (audit F29).
-        if not llm_available():
-            log("No LLM backend available (cloud key unset + Ollama down) - paused")
-            write_status(event, trigger, [], 0, session_id,
-                         degraded="No LLM backend (cloud key unset + Ollama down)")
+        # dropping the session (audit F29). Explicit episodic mode bypasses this
+        # probe without redefining llm_available().
+        try:
+            if not capture_backend_available():
+                log("No LLM backend available (cloud key unset + Ollama down) - paused")
+                write_status(event, trigger, [], 0, session_id,
+                             degraded="No LLM backend (cloud key unset + Ollama down)")
+                return
+        except ValueError as exc:
+            log(f"Invalid extraction mode configuration: {exc}")
+            write_status(event, trigger, [], 0, session_id, degraded=str(exc))
             return
 
         def finalize(swept_count: int):

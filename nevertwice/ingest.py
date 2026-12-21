@@ -505,9 +505,13 @@ def _sweep(args, project, agent) -> None:
     if not files:
         print(f"[ingest] no files matching {args.glob!r} in {d}", file=sys.stderr)
         sys.exit(1)
-    if not m.llm_available():
-        print("[ingest] no LLM backend (cloud key unset + Ollama down) - aborting",
-              file=sys.stderr)
+    try:
+        if not m.capture_backend_available():
+            print("[ingest] no LLM backend (cloud key unset + Ollama down) - aborting",
+                  file=sys.stderr)
+            sys.exit(2)
+    except ValueError as exc:
+        print(f"[ingest] invalid configuration: {exc}", file=sys.stderr)
         sys.exit(2)
     if not m.acquire_lock(timeout_s=120):
         print("[ingest] could not acquire vault lock - another process is busy",
@@ -574,9 +578,13 @@ def main():
     sid = args.session_id or j.get("session_id") or f"ingest-{uuid.uuid4().hex[:16]}"
     trigger = args.trigger or j.get("trigger") or "ingest"
 
-    if not m.llm_available():
-        print("[ingest] no LLM backend (cloud key unset + Ollama down) - aborting",
-              file=sys.stderr)
+    try:
+        if not m.capture_backend_available():
+            print("[ingest] no LLM backend (cloud key unset + Ollama down) - aborting",
+                  file=sys.stderr)
+            sys.exit(2)
+    except ValueError as exc:
+        print(f"[ingest] invalid configuration: {exc}", file=sys.stderr)
         sys.exit(2)
 
     if not m.acquire_lock(timeout_s=120):

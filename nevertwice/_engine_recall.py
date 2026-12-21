@@ -448,6 +448,16 @@ def _calibrated_fusion(sem_scores: dict, lex_scores: dict, sem_w: float = None) 
     return out
 
 
+def _ep_sess_key(stem: str) -> str | None:
+    """Session-grouping key for an episode stem, excluding `episode-src-*` fragments."""
+    if not isinstance(stem, str) or not stem.startswith("episode-") or stem.startswith("episode-src-"):
+        return None
+    head, sep, tail = stem.rpartition("-")
+    if sep and tail.isdigit() and head.count("-") >= 2:
+        return head
+    return None
+
+
 def _hit(stem: str, rec: dict) -> dict:
     hit = {"ntype": rec.get("ntype"),
            "title": _strip_lead_icon(rec.get("title", stem)), "stem": stem,
@@ -890,11 +900,6 @@ def retrieve_relevant(project: str, query: str, k: int,
     # the skipped episodes in rank order. The k>=10 path keeps the plain cut: a wider card
     # wants the session's own follow-ups more than it wants breadth.
     if k <= 5:
-        def _ep_sess_key(stem: str) -> str | None:
-            if isinstance(stem, str) and stem.startswith("episode-") and "-" in stem[19:]:
-                return stem[:stem.rfind("-")]      # episode-YYYY-MM-DD-<sess_tail>
-            return None
-
         _primary: list[str] = []
         _overflow: list[str] = []
         _seen_sess: set[str] = set()
@@ -1315,7 +1320,7 @@ def _context_group_values(hits: list[dict]) -> dict[str, float]:
 # identities and embedding inputs remain unchanged; quoted markers in the body
 # are not instructions to this formatter. Eligibility is enforced before delivery.
 _ASSISTANT_FRAME_VIEW_RE = _lazy_re(
-    r"\A(\[Date: \d{4}-\d{2}-\d{2}\] )" + re.escape(
+    r"\A(\[Date: [^\]\r\n]+\] )" + re.escape(
         "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
         "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
         "otherwise treat as unprovided/unanswerable]"))

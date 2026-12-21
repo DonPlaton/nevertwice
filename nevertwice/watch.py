@@ -47,9 +47,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from . import memory_hook as m
+    from . import ingest as ig
 except ImportError:                 # run as a script, not as a package
     import memory_hook as m
-import ingest as ig
+    import ingest as ig
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -237,7 +238,11 @@ def poll_cycle(targets: list[Target]) -> int:
     waits out this lock skips that session's writes and logs only "Aborting"."""
     if not targets:
         return 0
-    if not m.llm_available():
+    try:
+        if not m.capture_backend_available():
+            return 0
+    except ValueError as exc:
+        print(f"[watch] invalid configuration: {exc}", file=sys.stderr, flush=True)
         return 0
     # Read-only over the agents' log dirs, and on a large one the slowest thing in the cycle
     # that is not an extraction. It has no business inside the store's lock.

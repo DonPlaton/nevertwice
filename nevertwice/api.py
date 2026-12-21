@@ -697,7 +697,7 @@ def remember_lessons(lessons, *, project: str, embed: bool = True) -> list[str]:
 def capture_session(text: str, *, project: str | None = None,
                     agent: str | None = None, session_id: str | None = None,
                     cwd: str | None = None, trigger: str = "ingest",
-                    date: str | None = None) -> dict:
+                    date: str | None = None, embed: bool = True) -> dict:
     """Extract memory from a finished agent session: the same extraction →
     Patterns/Mistakes/Decisions → Context → embeddings pipeline the live hook and
     `ingest.py` run, tagged with `agent`. Returns a summary dict:
@@ -706,8 +706,10 @@ def capture_session(text: str, *, project: str | None = None,
     A stable `session_id` makes re-ingestion idempotent. `date` (ISO `YYYY-MM-DD`, or a
     full ISO timestamp) says when the session happened - an importer of old transcripts
     places its facts in time, and `as_of` can then answer for that time; default today.
-    Needs an LLM backend (cloud key or local Ollama); raises RuntimeError if none is
-    reachable or the vault lock is busy, ValueError on empty text or a malformed date.
+    Needs an LLM backend (cloud key or local Ollama) unless `NEVERTWICE_EXTRACT_MODE=episodic`;
+    raises RuntimeError if none is reachable or the vault lock is busy, ValueError on empty
+    text, malformed date, or contradictory mode config. `embed=False` registers episodic text
+    without calling the embedding model in `episodic` mode.
     Raises `CacheReadUnavailable` when a required cache read cannot be admitted."""
     if not text or not text.strip():
         raise ValueError("empty transcript text")
@@ -716,7 +718,7 @@ def capture_session(text: str, *, project: str | None = None,
     agent = (agent or m.DEFAULT_AGENT).strip() or m.DEFAULT_AGENT
     cwd = cwd or os.getcwd()
     sid = session_id or f"ingest-{uuid.uuid4().hex[:16]}"
-    if not m.llm_available():
+    if not m.capture_backend_available():
         raise RuntimeError("no LLM backend (cloud key unset + Ollama down)")
     if not m.acquire_lock(timeout_s=120):
         raise RuntimeError("could not acquire vault lock - another process is busy")
@@ -724,9 +726,10 @@ def capture_session(text: str, *, project: str | None = None,
         m.VAULT.mkdir(parents=True, exist_ok=True)
         db = m.load_processed()
         run_log: list[dict] = []
+        extra = {"embed": False} if embed is False else {}
         ok = m.process_session(sid, cwd, "", trigger, db, run_log=run_log,
                                agent=agent, transcript_text=text,
-                               project_override=project, timestamp=date)
+                               project_override=project, timestamp=date, **extra)
         if ok:
             m.rebuild_index()
             m.archive_old_sessions()

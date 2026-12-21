@@ -82,6 +82,16 @@ def _as_result(h: dict, low: bool, record: dict) -> dict:
             "prevention": record.get("prevention", ""), "low_confidence": low}
 
 
+def _ep_sess_key(stem: str) -> str | None:
+    """Session-grouping key for an episode stem, excluding `episode-src-*` fragments."""
+    if not isinstance(stem, str) or not stem.startswith("episode-") or stem.startswith("episode-src-"):
+        return None
+    head, sep, tail = stem.rpartition("-")
+    if sep and tail.isdigit() and head.count("-") >= 2:
+        return head
+    return None
+
+
 def _lex_overlap(qtok: set, r: dict, s: str) -> float:
     """Token-overlap lexical score (title+desc+prevention+stem) plus the recurrence
     prior, or 0.0 when no query term matches. One source for the lexical-fallback
@@ -306,11 +316,6 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     # must stay wide), and for k>=10, where a wider card wants the session's own follow-ups
     # more than it wants breadth.
     if k <= 5 and not (rerank or xrerank):
-        def _ep_sess_key(stem: str) -> str | None:
-            if isinstance(stem, str) and stem.startswith("episode-") and "-" in stem[19:]:
-                return stem[:stem.rfind("-")]      # episode-YYYY-MM-DD-<sess_tail>
-            return None
-
         _prim: list[dict] = []
         _over: list[dict] = []
         _seen_sess: set[str] = set()

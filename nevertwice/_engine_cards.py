@@ -893,12 +893,86 @@ def _retry_if_silent(extraction: dict, prompt: str, body: str, project_hint: str
     return extraction
 
 
+def capture_backend_available() -> bool:
+    """True when session capture can run: always for valid explicit episodic mode,
+    otherwise delegates to `llm_available()` without redefining it globally."""
+    _modes = _sibling("modes")
+    if _modes.is_episodic_mode():
+        _modes.check_mode_config()
+        return True
+    return llm_available()
+
+
+def _resolve_episode_day(dt, body: str, episodic_mod) -> tuple[str, bool]:
+    """Return `(day_tag, has_known_day)` without fabricating today's date for undated imports."""
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d"), True
+    mo = episodic_mod._DATE_IN_TRANSCRIPT_RE.search(body or "")
+    if mo:
+        cand = mo.group(1)
+        try:
+            datetime.strptime(cand, "%Y-%m-%d")
+            return cand, True
+        except ValueError:
+            pass
+    return "unknown", False
+
+
+def _build_episodic_records(body: str, ep_day: str, has_known_day: bool,
+                            session_id: str, project: str,
+                            *, swallow_errors: bool) -> list:
+    """Build redacted episodic chunk records using verified anchor date semantics."""
+    _episodic = _sibling("episodic")
+    _temporal = _sibling("temporal")
+    try:
+        if has_known_day:
+            _ep_source = _temporal.resolve_relative_dates(body, ep_day)
+            _ep_source = re.sub(
+                r"\blast\s+(?:saturday|sunday)\s+\[(\d{4}-\d{2}-\d{2})\]",
+                f"on \\1 (the weekend before {ep_day})",
+                _ep_source,
+                flags=re.I,
+            )
+            _ep_chunks = _episodic.extract_episodic_chunks(
+                _ep_source, session_date=ep_day, session_id=session_id)
+        else:
+            _ep_chunks = _episodic.extract_episodic_chunks(
+                body, session_date="", session_id=session_id)
+    except Exception as e:      # noqa: BLE001 - optional tier in all mode; retryable in episodic mode
+        if not swallow_errors:
+            raise
+        log(f"Episodic index skipped ({type(e).__name__}: {e})")
+        _ep_chunks = []
+    _ep_tail = re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))[-6:] or "sess"
+    _ep_records = []
+    for _ep_idx, _ep_chunk in enumerate(_ep_chunks):
+        if not _ep_chunk.strip():
+            continue
+        if _ep_chunk.startswith(f"[Date: {ep_day} | Speaker:"):
+            _ep_records.append((
+                f"episode-{ep_day}-{_ep_tail}-{_ep_idx}", "pattern", project,
+                f"Episode {ep_day} {_ep_tail}-{_ep_idx}",
+                redact_secrets(_ep_chunk), "", 0.9))
+        elif _ep_chunk.startswith(f"[Date: {ep_day}] [Assistant context]"):
+            _assistant_desc = redact_secrets(_ep_chunk.replace(
+                "[Assistant context]",
+                "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
+                "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
+                "otherwise treat as unprovided/unanswerable]", 1))
+            _ep_records.append((
+                f"episode-{ep_day}-{_ep_tail}-{_ep_idx}", "pattern", project,
+                f"Episode {ep_day} {_ep_tail}-{_ep_idx}",
+                _assistant_desc, "", 0.55))
+    return _ep_records
+
+
 def process_session(session_id: str, cwd: str, transcript_path: str,
                     trigger: str, processed_db: dict,
                     run_log: list | None = None, agent: str | None = None,
                     transcript_text: str | None = None,
                     project_override: str | None = None,
-                    timestamp: str | None = None) -> bool:
+                    timestamp: str | None = None,
+                    embed: bool = True) -> bool:
     refresh_lock()      # every long lock holder runs per-transcript through here:
     #                     keep the mtime fresh so a live sweep is never "stale-stolen"
     # Resolved HERE, not in the signature: a default argument is evaluated once at
@@ -959,7 +1033,7 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
             _from = max(0, int(prior["bytes"]))
         native = (agent == DEFAULT_AGENT
                   and trigger in ("SessionEnd", "PreCompact", "sweep_unprocessed", "process_now")
-                  and os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower() != "all")
+                  and os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower() not in ("all", "episodic"))
         parsed = read_transcript(
             transcript_path, from_byte=_from, include_source_fragments=native,
             source_root=_project_dir_for_cwd(cwd) if native else None)
@@ -980,10 +1054,53 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     # personal store turns the all-domain path on without waiting for a regex to agree.
     _modes = _sibling("modes")
     _temporal = _sibling("temporal")
+    _modes.check_mode_config()
     _dt = _parse_iso(parsed.get("timestamp"))
     _session_day = (_dt or datetime.now()).strftime("%Y-%m-%d")
     _raw_mode_env = os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower()
     _ext_mode = _modes.resolve_mode(None, body)
+
+    if _ext_mode == "episodic":
+        project = slug_project(project_hint)
+        _ep_day, _has_known_day = _resolve_episode_day(_dt, body, _sibling("episodic"))
+        _ep_records = _build_episodic_records(
+            body, _ep_day, _has_known_day, session_id, project, swallow_errors=False)
+        if not _ep_records:
+            log(f"Empty episodic transcript for {session_id[:8]} - marked, nothing to store")
+            mark_processed(processed_db, session_id, transcript_path, size=t_size)
+            return False
+        # Strict publication order: canonical Markdown -> searchable index -> session note -> watermark.
+        new_notes = _sibling("episodic_store").persist(
+            VAULT, session_id, project, _ep_records, load_embed_cache())
+        _indexed = update_embeddings(new_notes) if embed else register_note_text(new_notes)
+        if _indexed is False:
+            raise CacheWriteUnavailable(
+                "Memory notes were saved, but search index publication is incomplete; "
+                "preserve the memory files and inspect the storage before retrying.")
+        started = _dt or datetime.now().astimezone()
+        date = started.strftime("%Y-%m-%d")
+        time_str = started.strftime("%H:%M")
+        sess_stem = reserve_session_stem(date, time_str, project, session_id)
+        empty_links = {nt: [] for nt in TYPED_TYPES}
+        write_session_note(
+            project, date, time_str,
+            f"Episodic capture ({len(new_notes)} chunk(s))",
+            cwd, session_id, [], empty_links, trigger,
+            agent=agent, stem=sess_stem,
+        )
+        refresh_project_card(project)
+        mark_processed(processed_db, session_id, transcript_path, size=t_size)
+        zero_counts = {nt: 0 for nt in TYPED_TYPES}
+        log(f"Done {session_id[:8]} | episodic={len(new_notes)} (0 LLM calls)")
+        if run_log is not None:
+            run_log.append({
+                "session_id": session_id, "project": project, "time": time_str,
+                "patterns": 0, "mistakes": 0, "decisions": 0,
+                "proposed": dict(zero_counts), "refused": dict(zero_counts),
+                "quarantined": dict(zero_counts), "skipped": dict(zero_counts),
+                "off_topic": dict(zero_counts), "relevant": True,
+            })
+        return True
     #: The extractor is shown the RESOLVED dates ("yesterday [2023-05-19]"), so it can write an
     #: absolute day without inventing one. `facts_source` below stays the transcript as the user
     #: wrote it: an annotation this pass added must never be harvestable as a "verbatim" literal.
@@ -1230,41 +1347,9 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     # Gated on `relevant` as well as on the mode: the relevance gate's promise is that an
     # offtopic session contributes nothing to recall (audit C1), and level 2 is recall.
     if (_ext_mode == "all" and relevant
-            and os.environ.get("NEVERTWICE_EPISODIC_INDEX", "1") != "0"):
-        try:
-            _episodic = _sibling("episodic")
-            _ep_source = _temporal.resolve_relative_dates(body, date)
-            _ep_source = re.sub(
-                r"\blast\s+(?:saturday|sunday)\s+\[(\d{4}-\d{2}-\d{2})\]",
-                f"on \\1 (the weekend before {date})",
-                _ep_source,
-                flags=re.I,
-            )
-            _ep_chunks = _episodic.extract_episodic_chunks(
-                _ep_source, session_date=date, session_id=session_id)
-        except Exception as e:      # noqa: BLE001 - the episodic tier never costs the session
-            log(f"Episodic index skipped ({type(e).__name__}: {e})")
-            _ep_chunks = []
-        _ep_tail = re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))[-6:] or "sess"
-        _ep_records = []
-        for _ep_idx, _ep_chunk in enumerate(_ep_chunks):
-            if not _ep_chunk.strip():
-                continue
-            if _ep_chunk.startswith(f"[Date: {date} | Speaker:"):
-                _ep_records.append((
-                    f"episode-{date}-{_ep_tail}-{_ep_idx}", "pattern", project,
-                    f"Episode {date} {_ep_tail}-{_ep_idx}",
-                    redact_secrets(_ep_chunk), "", 0.9))
-            elif _ep_chunk.startswith(f"[Date: {date}] [Assistant context]"):
-                _assistant_desc = redact_secrets(_ep_chunk.replace(
-                    "[Assistant context]",
-                    "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
-                    "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
-                    "otherwise treat as unprovided/unanswerable]", 1))
-                _ep_records.append((
-                    f"episode-{date}-{_ep_tail}-{_ep_idx}", "pattern", project,
-                    f"Episode {date} {_ep_tail}-{_ep_idx}",
-                    _assistant_desc, "", 0.55))
+            and _modes.episodic_index_enabled()):
+        _ep_records = _build_episodic_records(
+            body, date, True, session_id, project, swallow_errors=True)
 
         # Episodic text is canonical evidence, not a disposable cache. Publish it
         # before indexing/mark_processed; a failed source write must remain retryable.

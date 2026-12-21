@@ -43,7 +43,13 @@ def main():
     print(BAR)
     print(f"  Vault          : {_mh.VAULT}")
     print(f"  Projects root  : {_mh.PROJECTS_ROOT}")
-    print(f"  Extraction LLM : {_mh.llm_backend_desc()}")
+    _modes = _mh._sibling("modes")
+    try:
+        _modes.check_mode_config()
+    except ValueError as exc:
+        print(f"[ERROR] Invalid extraction mode configuration: {exc}")
+        sys.exit(2)
+    print(f"  Extraction LLM : {'episodic (0 LLM calls)' if _modes.is_episodic_mode() else _mh.llm_backend_desc()}")
     print(BAR)
     print()
 
@@ -161,8 +167,9 @@ def _run(t0: float):
         _mh.archive_old_typed()
         _mh.prune_processed_db(db)
     # LLM context-summary compaction belongs to this non-interactive heavy path,
-    # not the live hook (which stays GPU-free under the vault lock - audit C4)
-    _mh.maintain_contexts()
+    # not the live hook (which stays GPU-free under the vault lock - audit C4).
+    # Explicit episodic mode must stay at 0 LLM calls here as well.
+    _mh.maintain_contexts(allow_llm=not _mh._sibling("modes").is_episodic_mode())
     _mh.write_status("ProcessNOW", "manual_button", run_log, 0, "process_now_full_scan")
 
     elapsed = time.time() - t0
