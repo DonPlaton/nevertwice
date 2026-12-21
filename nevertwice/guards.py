@@ -270,31 +270,35 @@ def safe_pattern(pat: str) -> bool:
 
 
 def _guard_id(pattern: str, scope: dict, unless: str | None = None,
-              when: str | None = None) -> str:
+              when: str | None = None, unless_line: str | None = None) -> str:
     import hashlib                               # noqa: PLC0415 - off the hot path by design
     key = f"{pattern}|{scope.get('project','')}|{scope.get('path_glob','')}"
     if when:
         key += f"|?{when}"
     if unless:
         key += f"|!{unless}"
+    if unless_line:
+        key += f"|~{unless_line}"
     h = hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:8]
     return f"g-{h}"
 
 
 def make_guard(pattern: str, message: str, *, project=None, path_glob=None, tool=None,
                born_from=(), date=None, unless: str | None = None,
-               when: str | None = None) -> dict | None:
-    """Construct an advisory guard, or None if the pattern, `when`, or `unless` is unsafe/uncompilable."""
+               when: str | None = None, unless_line: str | None = None) -> dict | None:
+    """Construct an advisory guard, or None if pattern or context predicates are unsafe/uncompilable."""
     if not safe_pattern(pattern) or not (message or "").strip():
         return None
     if when is not None and not safe_pattern(when):
         return None
     if unless is not None and not safe_pattern(unless):
         return None
+    if unless_line is not None and not safe_pattern(unless_line):
+        return None
     scope = {"project": (project or None), "path_glob": (path_glob or None),
              "tool": (tool or None)}
     guard = {
-        "id": _guard_id(pattern, scope, unless=unless, when=when),
+        "id": _guard_id(pattern, scope, unless=unless, when=when, unless_line=unless_line),
         "pattern": pattern,
         "message": message.strip()[:240],
         "scope": scope,
@@ -309,6 +313,8 @@ def make_guard(pattern: str, message: str, *, project=None, path_glob=None, tool
         guard["when"] = when
     if unless:
         guard["unless"] = unless
+    if unless_line:
+        guard["unless_line"] = unless_line
     return guard
 
 
@@ -381,7 +387,13 @@ def check(action_text: str, *, project=None, path=None, tool=None,
         if not _scope_matches(g, project, path, tool):
             continue
         try:
-            if any(re.search(g["pattern"], ln) for ln in lines):
+            unless_line = g.get("unless_line")
+            if unless_line:
+                matched = any(re.search(g["pattern"], ln) and not re.search(unless_line, ln)
+                              for ln in lines)
+            else:
+                matched = any(re.search(g["pattern"], ln) for ln in lines)
+            if matched:
                 when = g.get("when")
                 if when and not any(re.search(when, ln) for ln in lines):
                     continue
@@ -709,14 +721,14 @@ def record_fired(guard_ids, guards=None, persist=True, session=None) -> None:
 # regex is ReDoS-safe (validated by safe_pattern before use). The LLM path still handles the
 # long tail of project-specific mistakes; this just makes the offline floor genuinely useful.
 _FLOAT_MONEY_PAT = (
-    r"(?i)(?:price|cost|money|amount|total|balance|fee|tax|pay|cents?)\w*"
-    r"[^=\n]{0,20}=\s*float\s*\("
-    r"|\bfloat\s*\([^)\n]{0,40}(?:price|cost|money|amount|total|balance|fee|tax|pay|cents?)"
+    r"(?i)(?<![a-z])(?:price|cost|money|amount|total|fee|tax|cents?)(?![a-z])"
+    r"[^=\n]{0,9}(?<![!=<>])=(?!=)\s*float\("
+    r"|\bfloat\([^)\n]{0,24}(?<![a-z])(?:price|cost|money|amount|total|fee|tax|cents?)(?![a-z])"
 )
 
 _ANTIPATTERN_RULES = [
     (("sql", "f-string"), r"execute\s*\(\s*f[\"']"),
-    (("sql", "format"), r"execute\s*\(\s*[\"'][^\"']*[\"']\s*(?:%|\.format\s*\()"),
+    (("sql", "format"), r"""execute\s*\(\s*(?:"[^"]*"|'[^']*')\s*(?:%|\.format\s*\()"""),
     (("float", "money"), _FLOAT_MONEY_PAT),
     (("float", "price"), _FLOAT_MONEY_PAT),
     (("json", "status"), r"\.json\(\)"),
@@ -741,29 +753,33 @@ _ANTIPATTERN_RULES = [
     (("datetime.now", "naive"), r"\bdatetime\.now\s*\(\s*\)"),
     (("json.dumps", "ensure_ascii"), r"\bjson\.dumps\s*\("),
     (("cpu", "cuda"), r"(?:\btorch\.device\s*\(\s*['\"]cpu['\"]\s*\)|\.to\s*\(\s*['\"]cpu['\"]\s*\)|\bdevice\s*=\s*['\"]cpu['\"])"),
-    (("git", "push", "--force"), r"\bgit\s+push\b[^\n]*(?:--force\b|-f\b)"),
-    (("git", "add", "-a"), r"\bgit\s+add\s+(?:-A|--all|\.(?:\s|$))"),
+    (("git", "push", "--force"), r"\bgit\s+push\b[^\n;&|]*\s(?:--force(?!-with-lease)\b|-[a-zA-Z]*f\b)"),
+    (("git", "add", "-a"), r"\bgit\s+add\b[^\n;&|]*\s(?:-(?:A|-all)(?=\s|$|[;&|])|\.(?=\s|$|[;&|]))"),
     (("len()", "empty"), r"/\s*len\s*\("),
 ]
 
 # Context preconditions: when set, at least one scanned line must match.
 _ANTIPATTERN_WHEN = {
-    r"\.(remove|pop|insert|discard)\s*\(": r"\bfor\s+[^\n]+\bin\b",
+    r"\.(remove|pop|insert|discard)\s*\(": r"^\s*(?:async\s+)?for\s+[^\n]+\bin\b[^\n]*:",
 }
 
-# Context safeguards: when present on any scanned line, suppress the matching antipattern hit.
-_ANTIPATTERN_UNLESS = {
-    r"\.json\(\)": r"\b(?:raise_for_status\s*\(|\.ok\b|status_code\b)",
+# Per-line safeguards: suppress only a matching line carrying the safeguard.
+_ANTIPATTERN_UNLESS_LINE = {
     r"yaml\.load\s*\(": r"\bLoader\s*=\s*(?:yaml\.)?(?:Safe|CSafe|Base)Loader\b",
-    r"\b(?:open\s*\([^)]+\)|(?:read|write)_text\s*\([^)]*\))": r"(?:\bencoding\s*=|['\"][rwxat+U]*b[rwxat+U]*['\"])",
+    r"\b(?:open\s*\([^)]+\)|(?:read|write)_text\s*\([^)]*\))": r"(?:\bencoding\s*=|\bopen\s*\([^,\n]+,\s*(?:mode\s*=\s*)?['\"][rwxat+]*b[rwxat+]*['\"])",
     r"\bopen\s*\(": r"\bwith\s+[^\n]*\bopen\s*\(",
     r"\brequests\.(?:get|post|put|patch|delete|head|request)\s*\(": r"\btimeout\s*=",
-    r"\bdatetime\.now\s*\(\s*\)": r"(?:\.astimezone\s*\(|\.strftime\s*\(\s*['\"]%Y-%m-%d['\"]|\.date\s*\(\s*\))",
+    r"\bdatetime\.now\s*\(\s*\)": r"(?:\.astimezone\s*\(|\.date\s*\(\s*\)|\.strftime\s*\(\s*['\"](?![^'\"]*%[HIpMSfzZTcX])[^'\"]*%[Yymd][^'\"]*['\"]\s*\))",
     r"\bjson\.dumps\s*\(": r"\bensure_ascii\s*=\s*False\b",
+    r"/\s*len\s*\(": r"(?:/\s*len\s*\(\s*([A-Za-z_]\w*)\s*\)\s+if\s+(?:len\s*\(\s*\1\s*\)|\1\b)[^\n]*\belse\b|max\s*\(\s*1\b|or\s+1\b)",
+}
+
+# Cross-line safeguards: when present on any scanned line, suppress the matching antipattern hit.
+_ANTIPATTERN_UNLESS = {
+    r"\.json\(\)": r"(?:\braise_for_status\s*\(|\.ok\b|\bstatus_code\b)",
     r"(?:\btorch\.device\s*\(\s*['\"]cpu['\"]\s*\)|\.to\s*\(\s*['\"]cpu['\"]\s*\)|\bdevice\s*=\s*['\"]cpu['\"])": r"\bcuda\.is_available\s*\(",
-    r"\bgit\s+push\b[^\n]*(?:--force\b|-f\b)": r"--force-with-lease\b",
-    r"/\s*len\s*\(": r"(?:\bif\s+[^\n]*(?::|\belse\b)|max\s*\(\s*1\b|or\s+1\b)",
-    r"\.(remove|pop|insert|discard)\s*\(": r"(?:\bfor\s+[^\n]*\bin\s+(?:list|tuple|set)\s*\(|\.\s*copy\s*\(\s*\)|\[\s*:\s*\])",
+    r"\.(remove|pop|insert|discard)\s*\(": r"(?:\bfor\s+[^\n]*\bin\s+(?:list|tuple|set)\s*\(|\bfor\s+[^\n]*\bin\s+[^\n]*(?:\.\s*copy\s*\(\s*\)|\[\s*:\s*\]))",
+    r"/\s*len\s*\(": r"\bif\s+(?:not\s+[A-Za-z_]\w*\s*:|(?:not\s+)?len\s*\()",
 }
 
 
@@ -836,7 +852,8 @@ _FILE_EXTS = frozenset((
     "sqlite", "db", "xml",
 ))
 _PROHIBIT_RE = re.compile(
-    r"\b(?:never|avoid|do\s+not|don['\u2019]t|instead\s+of|not)\s+(?:\w+\s+){0,2}\Z",
+    r"\b(?:never|avoid|do\s+not|don['\u2019]t|instead\s+of|not)\s+"
+    r"(?!(?:forget|omit|skip|miss|ignore|drop|neglect|fail)\b)(?:\w+\s+){0,2}\Z",
     re.IGNORECASE,
 )
 
@@ -865,7 +882,7 @@ def _deterministic_pattern(note: dict) -> str | None:
             if not cand or _is_bare_filename(cand):
                 continue
             if is_prev and not mobj.group(5):
-                prefix = re.split(r"[.;\n]", text[max(0, mobj.start() - 28):mobj.start()])[-1]
+                prefix = re.split(r"[.;\n]", text[max(0, mobj.start() - 48):mobj.start()])[-1]
                 if not _PROHIBIT_RE.search(prefix):
                     continue
             if best is None or len(cand) > len(best):
@@ -908,7 +925,8 @@ def propose_from_mistake(note: dict, *, use_llm: bool = True) -> dict | None:
         return make_guard(pat, f"past mistake: {msg}", project=project,
                           born_from=[note.get("stem", "")],
                           when=_ANTIPATTERN_WHEN.get(pat),
-                          unless=_ANTIPATTERN_UNLESS.get(pat))
+                          unless=_ANTIPATTERN_UNLESS.get(pat),
+                          unless_line=_ANTIPATTERN_UNLESS_LINE.get(pat))
     return None
 
 

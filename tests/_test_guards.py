@@ -369,11 +369,34 @@ def test_unless_safeguard_suppresses_clean_code_and_validates_pattern():
         gw = G.make_guard(r"\.(?:remove|pop)\s*\(", "mutate in loop", project="p",
                           when=r"\bfor\s+[^\n]+\bin\b")
         assert gw is not None and gw["when"] == r"\bfor\s+[^\n]+\bin\b"
+        assert gw["id"] != G._guard_id(r"\.(?:remove|pop)\s*\(", gw["scope"])
+        assert g["id"] != G._guard_id(r"\.json\(\)", g["scope"])
         assert G.make_guard(r"\.(?:remove|pop)\s*\(", "mutate", project="p", when=".*") is None
         assert G.make_guard(r"\.(?:remove|pop)\s*\(", "mutate", project="p",
                             when=_hostile("(a+", ")+")) is None
+        assert G.make_guard(r"\.(?:remove|pop)\s*\(", "mutate", project="p", when="") is None
+        assert G.make_guard(r"\.json\(\)", "check", project="p", unless="") is None
+        assert G.make_guard(r"\bopen\s*\(", "use with", project="p", unless_line="") is None
+        assert G.make_guard(r"\bopen\s*\(", "use with", project="p", unless_line=".*") is None
+        assert G.make_guard(r"\bopen\s*\(", "use with", project="p",
+                            unless_line=_hostile("(a+", ")+")) is None
         assert len(G.check("for x in items:\n    items.remove(x)", project="p", guards=[gw])) == 1
         assert G.check("stack.pop()\nqueue.remove(head)", project="p", guards=[gw]) == []
+
+        gul = G.make_guard(r"\bopen\s*\(", "use with", project="p",
+                           unless_line=r"\bwith\s+[^\n]*\bopen\s*\(")
+        assert gul is not None and gul["unless_line"] == r"\bwith\s+[^\n]*\bopen\s*\("
+        assert gul["id"] != G._guard_id(r"\bopen\s*\(", gul["scope"])
+        assert G.check("with open(a) as f:\n    pass", project="p", guards=[gul]) == []
+        assert len(G.check("with open(a) as f:\n    pass\ng = open(b)", project="p", guards=[gul])) == 1
+
+        # Corrupt regexes in when/unless/unless_line must be skipped cleanly, never crash check().
+        corrupt = [
+            {"id": "g-c1", "pattern": r"foo", "when": "[", "status": "advisory", "message": "m", "scope": {}},
+            {"id": "g-c2", "pattern": r"foo", "unless": "[", "status": "advisory", "message": "m", "scope": {}},
+            {"id": "g-c3", "pattern": r"foo", "unless_line": "[", "status": "advisory", "message": "m", "scope": {}},
+        ]
+        assert G.check("foo", project="p", guards=corrupt) == []
     print("ok test_unless_safeguard_suppresses_clean_code_and_validates_pattern")
 
 
@@ -382,6 +405,8 @@ def test_antipattern_precision_and_unless_rules():
         assert G.safe_pattern(pat), f"unsafe unless pattern: {pat!r}"
     for pat in G._ANTIPATTERN_WHEN.values():
         assert G.safe_pattern(pat), f"unsafe when pattern: {pat!r}"
+    for pat in G._ANTIPATTERN_UNLESS_LINE.values():
+        assert G.safe_pattern(pat), f"unsafe unless_line pattern: {pat!r}"
 
     def _guard_for(title, desc, prev):
         return G.propose_from_mistake(
@@ -396,38 +421,52 @@ def test_antipattern_precision_and_unless_rules():
              "a query string was built with % formatting before execute()",
              "use the driver's parameter binding"),
             ['cur.execute("SELECT * FROM u WHERE id=%s" % uid)',
-             'cur.execute("SELECT * FROM u WHERE id={}".format(uid))'],
+             'cur.execute("SELECT * FROM u WHERE id={}".format(uid))',
+             'cur.execute("SELECT * FROM t WHERE status = \'active\' AND id = %s" % uid)',
+             'cur.execute("SELECT * FROM t WHERE name = \'{}\'".format(name))',
+             'cur.execute(\'SELECT * FROM t WHERE a = "x" AND b = %s\' % b)'],
             ['cur.execute("SELECT * FROM u WHERE id = %s", (uid,))'],
         ),
         (
             ("money kept as float",
              "prices were parsed with float() and a sum came out a cent short",
              "use Decimal for money; never float()"),
-            ["total = float(request.form['amount'])", "price = float(s)"],
-            ["velocity = float(row[2])"],
+            ["total = float(request.form['amount'])", "price = float(s)",
+             "unit_price = float(s)", "float(item['price'])"],
+            ["velocity = float(row[2])", "percent = float(x)", "feedback = float(r)",
+             "payload = float(s)", "float(syntax_score)", "if total != float(0):"],
         ),
         (
             ("open() without encoding on Windows",
              "a UTF-8 note was read with the cp1251 default",
              "open(path, encoding='utf-8') for every text file"),
-            ["open(path).read()", 'open("backup.txt").read()', "path.read_text()"],
+            ["open(path).read()", 'open("backup.txt").read()', "path.read_text()",
+             'open("bar").read()', 'open(path).write("tab")',
+             'sep = "b"\nlines = open(path).readlines()',
+             'open(a, encoding="utf-8")\nopen(b)'],
             ["open(path, encoding='utf-8')", "path.read_text(encoding='utf-8')",
-             'open("backup.txt", "rb")'],
+             'open("backup.txt", "rb")', 'open(path, mode="wb")'],
         ),
         (
             ("response.json() without checking status",
              "a 500 page was parsed as JSON",
              "check response.ok or raise_for_status() before .json()"),
             ["data = r.json()"],
-            ["r.raise_for_status()\ndata = r.json()", "if r.ok:\n    data = r.json()"],
+            ["r.raise_for_status()\ndata = r.json()", "if r.ok:\n    data = r.json()",
+             "if requests.get(url, timeout=10).ok:\n    data = r.json()",
+             "if resps[0].ok:\n    data = r.json()"],
         ),
         (
             ("naive datetime.now() mixed with aware",
              "arithmetic between naive datetime.now() and aware raised TypeError",
              "datetime.now().astimezone() everywhere"),
-            ["ts = datetime.now()"],
+            ["ts = datetime.now()",
+             "ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')",
+             "d = datetime.now().date()\nts = datetime.now()"],
             ["datetime.now().astimezone()", "datetime.now(timezone.utc)",
-             "datetime.now().strftime('%Y-%m-%d')"],
+             "datetime.now().date()", "datetime.now().strftime('%Y-%m-%d')",
+             "datetime.now().strftime('%Y/%m/%d')", "datetime.now().strftime('%Y%m%d')",
+             "datetime.now().strftime('%d.%m.%Y')"],
         ),
         (
             ("json.dumps escaped Cyrillic",
@@ -440,15 +479,25 @@ def test_antipattern_precision_and_unless_rules():
             ("requests call without a timeout",
              "a hung upstream blocked the worker forever",
              "always pass timeout= to requests"),
-            ["r = requests.get(url)"],
+            ["r = requests.get(url)",
+             "timeout = 10\nrequests.get(url)",
+             "requests.get(a, timeout=5)\nrequests.get(b)"],
             ["r = requests.get(url, timeout=10)"],
         ),
         (
             ("open() without a context manager",
              "a file handle leaked when an exception was raised",
              "with open(...) as f"),
-            ["f = open(path)"],
+            ["f = open(path)", "with open(a) as f:\n    pass\ng = open(b)"],
             ["with open(path) as f:"],
+        ),
+        (
+            ("yaml.load without safe loader",
+             "config file constructed arbitrary objects",
+             "use yaml.safe_load"),
+            ["yaml.load(data)",
+             "yaml.load(a, Loader=yaml.SafeLoader)\nyaml.load(b)"],
+            ["yaml.load(data, Loader=yaml.SafeLoader)"],
         ),
         (
             ("training left on the CPU",
@@ -461,26 +510,45 @@ def test_antipattern_precision_and_unless_rules():
             ("git push --force rewrote branch",
              "a force push dropped commits",
              "never git push --force; --force-with-lease only on your own branch"),
-            ["git push --force origin main"],
-            ["git push --force-with-lease origin feat"],
+            ["git push --force origin main",
+             "git push --force-with-lease origin feat && git push --force origin main",
+             "git push -uf origin main"],
+            ["git push --force-with-lease origin feat",
+             "git push origin branch-f",
+             "git push --some-f",
+             "git push --force-with-lease origin feat && echo -f"],
+        ),
+        (
+            ("git add -A swept cache file",
+             "a generated cache landed in git",
+             "add files by name; never git add -A"),
+            ["git add -A", "git add --all", "git add .",
+             "git add .&& git commit", "git add .; git commit", "git add -v -A"],
+            ["git add -Afoo", "git add --all-files", "git add file.py && echo -A"],
         ),
         (
             ("division by len() with no empty guard",
              "average() raised ZeroDivisionError on an empty list",
              "handle the empty case before dividing by len()"),
-            ["return sum(nums) / len(nums)"],
-            ["if nums:\n    return sum(nums) / len(nums)",
+            ["return sum(nums) / len(nums)",
+             "def mean(nums, debug=False):\n    if debug:\n        print('x')\n    return sum(nums) / len(nums)",
+             "tag = 'a' if flag else 'b'\nratio = hits / len(rows)"],
+            ["if not nums:\n    return 0.0\nreturn sum(nums) / len(nums)",
+             "if len(nums) > 0:\n    return sum(nums) / len(nums)",
              "return sum(nums) / len(nums) if nums else 0.0"],
         ),
         (
             ("list mutated while iterating over it",
              "items were removed from the list inside a for loop",
              "iterate over a copy or build a new list"),
-            ["for it in items:\n    if it.stale:\n        items.remove(it)"],
+            ["for it in items:\n    if it.stale:\n        items.remove(it)",
+             "backup = cfg.copy()\nfor k in cache:\n    cache.pop(k)",
+             "header = rows[:]\nfor x in items:\n    items.remove(x)"],
             ["for it in list(items):\n    if it.stale:\n        items.remove(it)",
              "for it in items[:]:\n    items.remove(it)",
              "for it in items.copy():\n    items.remove(it)",
-             "stack.pop()\nqueue.remove(head)"],
+             "stack.pop()\nqueue.remove(head)",
+             "xs = [a for a in b]\nstack.pop()"],
         ),
     ]
     for (title, desc, prev), bad_samples, good_samples in cases:
@@ -518,7 +586,28 @@ def test_deterministic_fallback_ignores_bare_filenames_and_positive_fixes():
                        "title": "t1", "desc": "d",
                        "prevention": "Assert foo.bar() is valid"}
         ga = G.propose_from_mistake(assert_note, use_llm=False)
-        assert ga is not None, ga
+        assert ga is not None and "foo" in ga["pattern"] and "bar" in ga["pattern"], ga
+
+        # Negated omissions must NOT turn required calls into inverted guards (F7).
+        for prev in ("do not forget `client.authenticate()`",
+                     "never skip `sandbox_guard.isolate()`"):
+            omit = {"stem": "s-omit", "ntype": "mistake", "project": "p",
+                    "title": "missed call", "desc": "missed required setup",
+                    "prevention": prev}
+            assert G.propose_from_mistake(omit, use_llm=False) is None, prev
+
+        # Longer prohibition phrase (>28 chars) must still extract the forbidden call (F7).
+        long_p = {"stem": "s-long", "ntype": "mistake", "project": "p",
+                  "title": "legacy api", "desc": "legacy api hung",
+                  "prevention": "instead of calling `legacy_fn` in production"}
+        gl = G.propose_from_mistake(long_p, use_llm=False)
+        assert gl is not None and "legacy_fn" in gl["pattern"], gl
+
+        # Dotfiles remain bare filenames and are ignored (F11).
+        dot_note = {"stem": "s-dot", "ntype": "mistake", "project": "p",
+                    "title": "leaked key", "desc": "cat .secrets.env leaked key",
+                    "prevention": "never print .secrets.env"}
+        assert G.propose_from_mistake(dot_note, use_llm=False) is None
     print("ok test_deterministic_fallback_ignores_bare_filenames_and_positive_fixes")
 
 
