@@ -342,6 +342,186 @@ def test_guard_pack_opt_in_via_env():
         print("ok test_guard_pack_opt_in_via_env")
 
 
+def test_unless_safeguard_suppresses_clean_code_and_validates_pattern():
+    with tempfile.TemporaryDirectory() as t:
+        _isolate(t)
+        base = G.make_guard(r"eval\(", "avoid")
+        assert base is not None and "unless" not in base and "when" not in base
+        assert base["id"] == G._guard_id(r"eval\(", base["scope"])
+
+        g = G.make_guard(
+            r"\.json\(\)", "check status", project="p",
+            unless=r"\b(?:raise_for_status\s*\(|\.ok\b)",
+        )
+        assert g is not None and g["unless"] == r"\b(?:raise_for_status\s*\(|\.ok\b)"
+        # Unsafe or too-broad unless pattern must be rejected at creation time.
+        assert G.make_guard(r"\.json\(\)", "check", project="p", unless=".*") is None
+        assert G.make_guard(r"\.json\(\)", "check", project="p",
+                            unless=_hostile("(a+", ")+")) is None
+
+        hits = G.check("data = r.json()", project="p", guards=[g])
+        assert len(hits) == 1
+        assert set(hits[0].keys()) == {"id", "status", "message", "scope"}
+        assert G.check("r = requests.get(u)\nr.raise_for_status()\ndata = r.json()",
+                       project="p", guards=[g]) == []
+        assert G.check("if r.ok:\n    data = r.json()", project="p", guards=[g]) == []
+
+        gw = G.make_guard(r"\.(?:remove|pop)\s*\(", "mutate in loop", project="p",
+                          when=r"\bfor\s+[^\n]+\bin\b")
+        assert gw is not None and gw["when"] == r"\bfor\s+[^\n]+\bin\b"
+        assert G.make_guard(r"\.(?:remove|pop)\s*\(", "mutate", project="p", when=".*") is None
+        assert G.make_guard(r"\.(?:remove|pop)\s*\(", "mutate", project="p",
+                            when=_hostile("(a+", ")+")) is None
+        assert len(G.check("for x in items:\n    items.remove(x)", project="p", guards=[gw])) == 1
+        assert G.check("stack.pop()\nqueue.remove(head)", project="p", guards=[gw]) == []
+    print("ok test_unless_safeguard_suppresses_clean_code_and_validates_pattern")
+
+
+def test_antipattern_precision_and_unless_rules():
+    for pat in G._ANTIPATTERN_UNLESS.values():
+        assert G.safe_pattern(pat), f"unsafe unless pattern: {pat!r}"
+    for pat in G._ANTIPATTERN_WHEN.values():
+        assert G.safe_pattern(pat), f"unsafe when pattern: {pat!r}"
+
+    def _guard_for(title, desc, prev):
+        return G.propose_from_mistake(
+            {"stem": "s-test", "ntype": "mistake", "project": "p",
+             "title": title, "desc": desc, "prevention": prev},
+            use_llm=False,
+        )
+
+    cases = [
+        (
+            ("SQL built by percent formatting",
+             "a query string was built with % formatting before execute()",
+             "use the driver's parameter binding"),
+            ['cur.execute("SELECT * FROM u WHERE id=%s" % uid)',
+             'cur.execute("SELECT * FROM u WHERE id={}".format(uid))'],
+            ['cur.execute("SELECT * FROM u WHERE id = %s", (uid,))'],
+        ),
+        (
+            ("money kept as float",
+             "prices were parsed with float() and a sum came out a cent short",
+             "use Decimal for money; never float()"),
+            ["total = float(request.form['amount'])", "price = float(s)"],
+            ["velocity = float(row[2])"],
+        ),
+        (
+            ("open() without encoding on Windows",
+             "a UTF-8 note was read with the cp1251 default",
+             "open(path, encoding='utf-8') for every text file"),
+            ["open(path).read()", 'open("backup.txt").read()', "path.read_text()"],
+            ["open(path, encoding='utf-8')", "path.read_text(encoding='utf-8')",
+             'open("backup.txt", "rb")'],
+        ),
+        (
+            ("response.json() without checking status",
+             "a 500 page was parsed as JSON",
+             "check response.ok or raise_for_status() before .json()"),
+            ["data = r.json()"],
+            ["r.raise_for_status()\ndata = r.json()", "if r.ok:\n    data = r.json()"],
+        ),
+        (
+            ("naive datetime.now() mixed with aware",
+             "arithmetic between naive datetime.now() and aware raised TypeError",
+             "datetime.now().astimezone() everywhere"),
+            ["ts = datetime.now()"],
+            ["datetime.now().astimezone()", "datetime.now(timezone.utc)",
+             "datetime.now().strftime('%Y-%m-%d')"],
+        ),
+        (
+            ("json.dumps escaped Cyrillic",
+             "a Russian note was written as unicode escapes",
+             "json.dumps(..., ensure_ascii=False) for anything a person reads"),
+            ["out = json.dumps(data)"],
+            ["out = json.dumps(data, ensure_ascii=False)"],
+        ),
+        (
+            ("requests call without a timeout",
+             "a hung upstream blocked the worker forever",
+             "always pass timeout= to requests"),
+            ["r = requests.get(url)"],
+            ["r = requests.get(url, timeout=10)"],
+        ),
+        (
+            ("open() without a context manager",
+             "a file handle leaked when an exception was raised",
+             "with open(...) as f"),
+            ["f = open(path)"],
+            ["with open(path) as f:"],
+        ),
+        (
+            ("training left on the CPU",
+             "device was hard-coded to cpu and a run took twelve hours",
+             "torch.device('cuda'); fall back behind torch.cuda.is_available()"),
+            ["device = torch.device('cpu')", "model.to('cpu')"],
+            ["device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')"],
+        ),
+        (
+            ("git push --force rewrote branch",
+             "a force push dropped commits",
+             "never git push --force; --force-with-lease only on your own branch"),
+            ["git push --force origin main"],
+            ["git push --force-with-lease origin feat"],
+        ),
+        (
+            ("division by len() with no empty guard",
+             "average() raised ZeroDivisionError on an empty list",
+             "handle the empty case before dividing by len()"),
+            ["return sum(nums) / len(nums)"],
+            ["if nums:\n    return sum(nums) / len(nums)",
+             "return sum(nums) / len(nums) if nums else 0.0"],
+        ),
+        (
+            ("list mutated while iterating over it",
+             "items were removed from the list inside a for loop",
+             "iterate over a copy or build a new list"),
+            ["for it in items:\n    if it.stale:\n        items.remove(it)"],
+            ["for it in list(items):\n    if it.stale:\n        items.remove(it)",
+             "for it in items[:]:\n    items.remove(it)",
+             "for it in items.copy():\n    items.remove(it)",
+             "stack.pop()\nqueue.remove(head)"],
+        ),
+    ]
+    for (title, desc, prev), bad_samples, good_samples in cases:
+        g = _guard_for(title, desc, prev)
+        assert g is not None, f"expected guard for {title!r}"
+        for bad in bad_samples:
+            assert G.check(bad, project="p", guards=[g]), f"{title!r} missed bad: {bad!r} (g={g})"
+        for good in good_samples:
+            assert not G.check(good, project="p", guards=[g]), f"{title!r} FP on good: {good!r} (g={g})"
+    print("ok test_antipattern_precision_and_unless_rules")
+
+
+def test_deterministic_fallback_ignores_bare_filenames_and_positive_fixes():
+    with tempfile.TemporaryDirectory() as t:
+        _isolate(t)
+        fn_note = {"stem": "s-fn", "ntype": "mistake", "project": "p",
+                   "title": "debug print broke stdout",
+                   "desc": "debug print in helper.py broke stdout",
+                   "prevention": "log to stderr"}
+        assert G.propose_from_mistake(fn_note, use_llm=False) is None
+
+        pos_note = {"stem": "s-pos", "ntype": "mistake", "project": "p",
+                    "title": "crashed on empty input",
+                    "desc": "crashed on empty input",
+                    "prevention": "guard with `if items:` before rendering"}
+        assert G.propose_from_mistake(pos_note, use_llm=False) is None
+
+        prohib_note = {"stem": "s-prohib", "ntype": "mistake", "project": "p",
+                       "title": "bad flag", "desc": "broke build",
+                       "prevention": "never pass `--unsafe-cache` in CI"}
+        gp = G.propose_from_mistake(prohib_note, use_llm=False)
+        assert gp is not None and "unsafe" in gp["pattern"] and "cache" in gp["pattern"], gp
+
+        assert_note = {"stem": "s-assert", "ntype": "mistake", "project": "p",
+                       "title": "t1", "desc": "d",
+                       "prevention": "Assert foo.bar() is valid"}
+        ga = G.propose_from_mistake(assert_note, use_llm=False)
+        assert ga is not None, ga
+    print("ok test_deterministic_fallback_ignores_bare_filenames_and_positive_fixes")
+
+
 if __name__ == "__main__":
     test_safe_pattern_rejects_redos_and_junk()
     test_a_safe_pattern_survives_a_slow_machine()
@@ -358,4 +538,7 @@ if __name__ == "__main__":
     test_universal_pack_safe_fires_and_stays_advisory()
     test_pack_guard_never_promotes_to_blocking()
     test_guard_pack_opt_in_via_env()
+    test_unless_safeguard_suppresses_clean_code_and_validates_pattern()
+    test_antipattern_precision_and_unless_rules()
+    test_deterministic_fallback_ignores_bare_filenames_and_positive_fixes()
     print("\nall guards self-checks passed")

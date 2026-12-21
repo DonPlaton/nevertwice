@@ -269,22 +269,32 @@ def safe_pattern(pat: str) -> bool:
     return _redos_safe(pat)              # authoritative, shape-agnostic: reject any real backtracker
 
 
-def _guard_id(pattern: str, scope: dict) -> str:
+def _guard_id(pattern: str, scope: dict, unless: str | None = None,
+              when: str | None = None) -> str:
     import hashlib                               # noqa: PLC0415 - off the hot path by design
-    h = hashlib.sha1(f"{pattern}|{scope.get('project','')}|{scope.get('path_glob','')}"
-                     .encode("utf-8", "replace")).hexdigest()[:8]
+    key = f"{pattern}|{scope.get('project','')}|{scope.get('path_glob','')}"
+    if when:
+        key += f"|?{when}"
+    if unless:
+        key += f"|!{unless}"
+    h = hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:8]
     return f"g-{h}"
 
 
 def make_guard(pattern: str, message: str, *, project=None, path_glob=None, tool=None,
-               born_from=(), date=None) -> dict | None:
-    """Construct an advisory guard, or None if the pattern is unsafe/uncompilable."""
+               born_from=(), date=None, unless: str | None = None,
+               when: str | None = None) -> dict | None:
+    """Construct an advisory guard, or None if the pattern, `when`, or `unless` is unsafe/uncompilable."""
     if not safe_pattern(pattern) or not (message or "").strip():
+        return None
+    if when is not None and not safe_pattern(when):
+        return None
+    if unless is not None and not safe_pattern(unless):
         return None
     scope = {"project": (project or None), "path_glob": (path_glob or None),
              "tool": (tool or None)}
-    return {
-        "id": _guard_id(pattern, scope),
+    guard = {
+        "id": _guard_id(pattern, scope, unless=unless, when=when),
         "pattern": pattern,
         "message": message.strip()[:240],
         "scope": scope,
@@ -295,6 +305,11 @@ def make_guard(pattern: str, message: str, *, project=None, path_glob=None, tool
         "seen_sessions": [], "delivered_sessions": [], "last_fired": "",
         "overrides": [],            # learned exceptions: (reason) the agent gave when overriding
     }
+    if when:
+        guard["when"] = when
+    if unless:
+        guard["unless"] = unless
+    return guard
 
 
 def register(guards: list[dict], guard: dict) -> bool:
@@ -367,6 +382,12 @@ def check(action_text: str, *, project=None, path=None, tool=None,
             continue
         try:
             if any(re.search(g["pattern"], ln) for ln in lines):
+                when = g.get("when")
+                if when and not any(re.search(when, ln) for ln in lines):
+                    continue
+                unless = g.get("unless")
+                if unless and any(re.search(unless, ln) for ln in lines):
+                    continue
                 hits.append({"id": g["id"], "status": g["status"],
                              "message": g["message"], "scope": g["scope"]})
         except re.error:
@@ -687,17 +708,26 @@ def record_fired(guard_ids, guards=None, persist=True, session=None) -> None:
 # "coarse code-token" to real repeat-matching on the universal pitfalls, without any model. Each
 # regex is ReDoS-safe (validated by safe_pattern before use). The LLM path still handles the
 # long tail of project-specific mistakes; this just makes the offline floor genuinely useful.
+_FLOAT_MONEY_PAT = (
+    r"(?i)(?:price|cost|money|amount|total|balance|fee|tax|pay|cents?)\w*"
+    r"[^=\n]{0,20}=\s*float\s*\("
+    r"|\bfloat\s*\([^)\n]{0,40}(?:price|cost|money|amount|total|balance|fee|tax|pay|cents?)"
+)
+
 _ANTIPATTERN_RULES = [
     (("sql", "f-string"), r"execute\s*\(\s*f[\"']"),
-    (("sql", "format"), r"execute\s*\(\s*[\"'].*%[s(]"),
-    (("float", "money"), r"\bfloat\s*\("),
-    (("float", "price"), r"\bfloat\s*\("),
+    (("sql", "format"), r"execute\s*\(\s*[\"'][^\"']*[\"']\s*(?:%|\.format\s*\()"),
+    (("float", "money"), _FLOAT_MONEY_PAT),
+    (("float", "price"), _FLOAT_MONEY_PAT),
     (("json", "status"), r"\.json\(\)"),
     (("json", "response.ok"), r"\.json\(\)"),
     (("bare", "except"), r"except\s*:"),
     (("mutable", "default"), r"def\s+\w+\([^)]*=\s*(\[\s*\]|\{\s*\})"),
+    (("mutat", "iterat"), r"\.(remove|pop|insert|discard)\s*\("),
     (("iterat", "modif"), r"\.(remove|pop|insert|discard)\s*\("),   # the mutating call, not any for-loop
     (("eval",), r"\beval\s*\("),
+    (("exec(",), r"\bexec\s*\("),
+    (("md5", "password"), r"\bhashlib\.(?:md5|sha1)\s*\("),
     (("shell", "true"), r"shell\s*=\s*True"),
     (("== none",), r"[!=]=\s*None\b"),
     (("isinstance",), r"\btype\s*\([^)]{1,40}\)\s*=="),
@@ -705,7 +735,36 @@ _ANTIPATTERN_RULES = [
     (("pickle",), r"pickle\.loads?\s*\("),
     (("yaml", "load"), r"yaml\.load\s*\("),
     (("verify", "false"), r"verify\s*=\s*False"),
+    (("open(", "encoding"), r"\b(?:open\s*\([^)]+\)|(?:read|write)_text\s*\([^)]*\))"),
+    (("open(", "context manager"), r"\bopen\s*\("),
+    (("requests", "timeout"), r"\brequests\.(?:get|post|put|patch|delete|head|request)\s*\("),
+    (("datetime.now", "naive"), r"\bdatetime\.now\s*\(\s*\)"),
+    (("json.dumps", "ensure_ascii"), r"\bjson\.dumps\s*\("),
+    (("cpu", "cuda"), r"(?:\btorch\.device\s*\(\s*['\"]cpu['\"]\s*\)|\.to\s*\(\s*['\"]cpu['\"]\s*\)|\bdevice\s*=\s*['\"]cpu['\"])"),
+    (("git", "push", "--force"), r"\bgit\s+push\b[^\n]*(?:--force\b|-f\b)"),
+    (("git", "add", "-a"), r"\bgit\s+add\s+(?:-A|--all|\.(?:\s|$))"),
+    (("len()", "empty"), r"/\s*len\s*\("),
 ]
+
+# Context preconditions: when set, at least one scanned line must match.
+_ANTIPATTERN_WHEN = {
+    r"\.(remove|pop|insert|discard)\s*\(": r"\bfor\s+[^\n]+\bin\b",
+}
+
+# Context safeguards: when present on any scanned line, suppress the matching antipattern hit.
+_ANTIPATTERN_UNLESS = {
+    r"\.json\(\)": r"\b(?:raise_for_status\s*\(|\.ok\b|status_code\b)",
+    r"yaml\.load\s*\(": r"\bLoader\s*=\s*(?:yaml\.)?(?:Safe|CSafe|Base)Loader\b",
+    r"\b(?:open\s*\([^)]+\)|(?:read|write)_text\s*\([^)]*\))": r"(?:\bencoding\s*=|['\"][rwxat+U]*b[rwxat+U]*['\"])",
+    r"\bopen\s*\(": r"\bwith\s+[^\n]*\bopen\s*\(",
+    r"\brequests\.(?:get|post|put|patch|delete|head|request)\s*\(": r"\btimeout\s*=",
+    r"\bdatetime\.now\s*\(\s*\)": r"(?:\.astimezone\s*\(|\.strftime\s*\(\s*['\"]%Y-%m-%d['\"]|\.date\s*\(\s*\))",
+    r"\bjson\.dumps\s*\(": r"\bensure_ascii\s*=\s*False\b",
+    r"(?:\btorch\.device\s*\(\s*['\"]cpu['\"]\s*\)|\.to\s*\(\s*['\"]cpu['\"]\s*\)|\bdevice\s*=\s*['\"]cpu['\"])": r"\bcuda\.is_available\s*\(",
+    r"\bgit\s+push\b[^\n]*(?:--force\b|-f\b)": r"--force-with-lease\b",
+    r"/\s*len\s*\(": r"(?:\bif\s+[^\n]*(?::|\belse\b)|max\s*\(\s*1\b|or\s+1\b)",
+    r"\.(remove|pop|insert|discard)\s*\(": r"(?:\bfor\s+[^\n]*\bin\s+(?:list|tuple|set)\s*\(|\.\s*copy\s*\(\s*\)|\[\s*:\s*\])",
+}
 
 
 def _antipattern_for(note: dict) -> str | None:
@@ -770,18 +829,46 @@ _CODEISH = re.compile(
     re.IGNORECASE)
 
 
+_FILE_EXTS = frozenset((
+    "py", "js", "ts", "tsx", "jsx", "json", "jsonl", "md", "txt",
+    "yml", "yaml", "toml", "ini", "cfg", "env", "csv", "sql", "sh",
+    "bat", "ps1", "html", "css", "exe", "dll", "log", "lock",
+    "sqlite", "db", "xml",
+))
+_PROHIBIT_RE = re.compile(
+    r"\b(?:never|avoid|do\s+not|don['\u2019]t|instead\s+of|not)\s+(?:\w+\s+){0,2}\Z",
+    re.IGNORECASE,
+)
+
+
+def _is_bare_filename(cand: str) -> bool:
+    """True for plain filenames like `helper.py` or `secrets.env`, not code calls."""
+    if "." not in cand or "(" in cand or " " in cand:
+        return False
+    return cand.rsplit(".", 1)[-1].lower() in _FILE_EXTS
+
+
 def _deterministic_pattern(note: dict) -> str | None:
     """A no-LLM fallback: first try the known anti-pattern rules (which match the BUGGY
     construct precisely), then fall back to lifting the most distinctive code-like token from
-    the mistake. The LLM path produces the precise mistake-repeat pattern for the long tail."""
+    the mistake. Bare filenames are skipped, and `prevention` only contributes explicit
+    prohibitions or `assert ...` checks so positive fixes never become false-positive guards."""
     rule = _antipattern_for(note)
     if rule:
         return rule
-    for field in (note.get("desc", ""), note.get("title", ""), note.get("prevention", "")):
+    for fname in ("desc", "title", "prevention"):
+        text = note.get(fname, "") or ""
+        is_prev = fname == "prevention"
         best = None
-        for mobj in _CODEISH.finditer(field or ""):
+        for mobj in _CODEISH.finditer(text):
             cand = next((g for g in mobj.groups() if g), "").strip()
-            if cand and (best is None or len(cand) > len(best)):
+            if not cand or _is_bare_filename(cand):
+                continue
+            if is_prev and not mobj.group(5):
+                prefix = re.split(r"[.;\n]", text[max(0, mobj.start() - 28):mobj.start()])[-1]
+                if not _PROHIBIT_RE.search(prefix):
+                    continue
+            if best is None or len(cand) > len(best):
                 best = cand
         if best and len(best) >= 3:
             pat = re.escape(best)
@@ -819,7 +906,9 @@ def propose_from_mistake(note: dict, *, use_llm: bool = True) -> dict | None:
     if pat:
         msg = (note.get("prevention") or note.get("title") or "past mistake")[:200]
         return make_guard(pat, f"past mistake: {msg}", project=project,
-                          born_from=[note.get("stem", "")])
+                          born_from=[note.get("stem", "")],
+                          when=_ANTIPATTERN_WHEN.get(pat),
+                          unless=_ANTIPATTERN_UNLESS.get(pat))
     return None
 
 
