@@ -92,7 +92,8 @@ def _checkpoint(cache: dict, rebuild: bool, stage_fp: Path) -> None:
             raise m.CacheWriteUnavailable("Search cache update is incomplete; preserve memory files and inspect storage.")
 
 
-def _run_embed(rebuild: bool, *, text_only: bool = False, force: bool = False):
+def _run_embed(rebuild: bool, *, text_only: bool = False, force: bool = False,
+               rebuild_scale: bool = True):
     old_cache = m.load_embed_cache()
     if not m._cache_generation_safe():
         raise m.CacheWriteUnavailable("Search cache is incomplete; preserve memory files and inspect storage.")
@@ -263,9 +264,17 @@ def _run_embed(rebuild: bool, *, text_only: bool = False, force: bool = False):
         meta["prefixed"] = prefixed
         if m.save_embed_meta(meta) is False:
             raise m.CacheWriteUnavailable("Search cache metadata was not saved; inspect the storage before retrying.")
+    elif rebuild and force:
+        for suffix in ("", ".bak", ".prev"):
+            meta_fp = m.EMBED_META.with_name(m.EMBED_META.name + suffix)
+            try:
+                meta_fp.unlink(missing_ok=True)
+            except OSError:
+                pass
     # rebuild the SQLite scale index so the retrieval hot path reflects the
     # refreshed cache (audit C2/C3) - derived & rebuildable, failures are ignored
-    m.rebuild_scale_index()
+    if rebuild_scale:
+        m.rebuild_scale_index()
     if text_only:
         print(f"[embed_index] done (text-only): +{added} indexed, {skipped} cached with vectors, "
               f"{len(cache)} total", file=sys.stderr)

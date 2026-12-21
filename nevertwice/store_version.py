@@ -397,6 +397,20 @@ def validate(vault: Path) -> dict:
 
 # ── rebuild ─────────────────────────────────────────────────────────────
 
+def _has_canonical_markdown(vault: Path) -> bool:
+    """Cheap filesystem probe for canonical Markdown (typed notes, Archive/, Episodes/)."""
+    for folder in m.TYPE_FOLDER.values():
+        d = vault / folder
+        if d.is_dir():
+            if any(d.glob("*.md")):
+                return True
+            arch = d / "Archive"
+            if arch.is_dir() and any(arch.glob("*.md")):
+                return True
+    ep = vault / "Episodes"
+    return ep.is_dir() and any(ep.glob("*.md"))
+
+
 def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = False) -> dict:
     """Reconstruct every derived artifact from the notes.
 
@@ -457,9 +471,12 @@ def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = Fal
                           f"are never touched"}
 
     has_expensive = any((vault / name).exists() for name in EXPENSIVE)
+    needs_text_only_boot = (
+        not include_embeddings and not has_expensive and _has_canonical_markdown(vault)
+    )
     _ix = m._sibling("index_sqlite")
     try:
-        _emb = m._sibling("embed_index") if (include_embeddings or not has_expensive) else None
+        _emb = m._sibling("embed_index") if (include_embeddings or needs_text_only_boot) else None
     except Exception as exc:                 # noqa: BLE001 - preserve the CLI failure report
         return {"ok": False, "dry_run": False, "vault": vault_label,
                 "removed": [], "rebuilt": [f"embeddings FAILED: {type(exc).__name__}"],
@@ -488,17 +505,13 @@ def rebuild(vault: Path, *, dry_run: bool = True, include_embeddings: bool = Fal
                         "preserved": [n for n in PRESERVED if (vault / n).exists()],
                         "skipped": skipped, "digest": digest(vault),
                         "detail": "embedding rebuild failed"}
-        elif not has_expensive and not m.load_embed_cache():
-            _ep = m._sibling("episodic_store")
-            has_canonical = bool(m._iter_all_notes()) or (
-                _ep is not None and bool(_ep.load(vault))
-            )
-            if has_canonical:
-                try:
-                    _emb._run_embed(False, text_only=True)
+        elif needs_text_only_boot:
+            try:
+                if not m.load_embed_cache():
+                    _emb._run_embed(False, text_only=True, rebuild_scale=False)
                     rebuilt.append("text-only cache")
-                except Exception as exc:     # noqa: BLE001 - report, never abort the rest
-                    rebuilt.append(f"text-only cache FAILED: {type(exc).__name__}")
+            except Exception as exc:         # noqa: BLE001 - report, never abort the rest
+                rebuilt.append(f"text-only cache FAILED: {type(exc).__name__}")
 
         removed = []
         for name in targets:

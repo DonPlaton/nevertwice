@@ -49,7 +49,9 @@ def _offline_env(vault: Path, wall_tmp: Path) -> dict:
         "NEVERTWICE_EPISODIC_INDEX": "1",
         "NEVERTWICE_CLOUD": "none",
         "CLAUDE_MEMORY_CLOUD": "none",
-        "NEVERTWICE_OLLAMA_URL": "http://127.0.0.1:1",
+        "OLLAMA_URL": "http://127.0.0.1:1",
+        "OLLAMA_TAGS_URL": "http://127.0.0.1:1",
+        "OLLAMA_EMBED_URL": "http://127.0.0.1:1",
         "NEVERTWICE_TELEMETRY_READONLY": "1",
         "NEVERTWICE_XRERANK": "0",
         "PYTHONUTF8": "1",
@@ -177,8 +179,8 @@ class OfflineRebuildAndOnboarding(unittest.TestCase):
                 cwd=str(ROOT), env=env2, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=60,
             )
-            self.assertNotEqual(refused.returncode, 0,
-                                "--text-only --rebuild must refuse while cached vectors exist")
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertIn("Refusing --text-only --rebuild", refused.stderr)
             after_ref = json.loads((vault / ".embeddings_cache.json").read_text(encoding="utf-8"))
             self.assertEqual(after_ref[vec_stem].get("vec"), sentinel_vec)
 
@@ -208,6 +210,45 @@ class OfflineRebuildAndOnboarding(unittest.TestCase):
         self.assertTrue(any("Avoid raw string SQL" in h["title"] for h in mistake_hits), repr(mistake_hits))
         ep_hits = api.recall("therapy cadence", project=PROJECT, k=5, xrerank=False)
         self.assertTrue(any("five sessions" in h["description"] for h in ep_hits), repr(ep_hits))
+
+    def test_store_version_rebuild_catches_corrupt_episode_on_cold_vault(self):
+        vault = make_sandbox(m, offline=True)
+        ep_dir = vault / "Episodes"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        (ep_dir / "bad.md").write_text("not valid episode frontmatter", encoding="utf-8")
+        self.assertFalse((vault / ".embeddings_cache.json").exists())
+
+        res = store_version.rebuild(vault, dry_run=False, include_embeddings=False)
+        self.assertFalse(res["ok"], res)
+        self.assertTrue(any("text-only cache FAILED" in r for r in res["rebuilt"]), res)
+        self.assertFalse(m.holds_lock())
+
+    def test_store_version_rebuild_indexes_archive_only_cold_vault(self):
+        vault = make_sandbox(m, offline=True)
+        arch = vault / "Mistakes" / "Archive"
+        arch.mkdir(parents=True, exist_ok=True)
+        (arch / f"2020-01-01-{PROJECT}-mistake-old.md").write_text(
+            "---\n"
+            f"project: {PROJECT}\n"
+            "type: mistake\n"
+            "title: Archived zircon mistake\n"
+            "created: 2020-01-01\n"
+            "---\n\n"
+            "# Archived zircon mistake\n\n"
+            "## Description\n\n"
+            "Marker zircon-archive-881 was stored only in Archive.\n\n"
+            "## Prevention\n\n"
+            "Keep Archive indexed during cold rebuilds.\n",
+            encoding="utf-8",
+        )
+        self.assertFalse((vault / ".embeddings_cache.json").exists())
+        with patch.object(m, "embedder_available", side_effect=_forbid_model), \
+                patch.object(m, "embed_text", side_effect=_forbid_model):
+            res = store_version.rebuild(vault, dry_run=False, include_embeddings=False)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue((vault / ".embeddings_cache.json").is_file())
+        hits = api.recall("zircon archive", project=PROJECT, k=5, xrerank=False)
+        self.assertTrue(any("zircon-archive-881" in h["description"] for h in hits), repr(hits))
 
     def test_isolated_onboarding_claude_code_codex_cursor_e2e(self):
         with tempfile.TemporaryDirectory(prefix="nt_m41_onboard_") as td:
@@ -287,58 +328,62 @@ class OfflineRebuildAndOnboarding(unittest.TestCase):
                     patch.dict(os.environ, {"NEVERTWICE_EXTRACT_MODE": "episodic",
                                             "NEVERTWICE_EPISODIC_INDEX": "1",
                                             "NEVERTWICE_TELEMETRY_READONLY": "1"}):
+                prev_vault = m.VAULT
                 m._rebase_vault(vault)
-                codex = hosts.get("codex")
-                self.assertTrue(codex.discover())
-                self.assertEqual(codex.install_status()["state"], "not_wired")
-                first = codex.read()
-                self.assertTrue(first["events"])
-                self.assertNotIn("helpful coding agent", " ".join(e.get("prompt", "") for e in first["events"]))
-                self.assertEqual(codex.read(first["cursor"])["events"], [])
-                lines = [
-                    f"{'user' if e['hook_event_name'] == 'UserPromptSubmit' else 'assistant'}: {e['prompt']}"
-                    for e in first["events"]
-                    if e["hook_event_name"] in ("UserPromptSubmit", "AssistantMessage")
-                ]
-                with patch.object(m, "git_autocommit"), \
-                        patch.object(m, "embed_text", side_effect=_forbid_model):
-                    cap = api.capture_session("\n".join(lines), project="codex_demo",
-                                              session_id="m41-codex", date="2026-09-13", embed=False)
-                self.assertTrue(cap["stored"])
-                chits = api.recall("invoice endpoint time out", project="codex_demo", k=5, xrerank=False)
-                self.assertTrue(any("invoice" in h["description"] for h in chits), repr(chits))
+                try:
+                    codex = hosts.get("codex")
+                    self.assertTrue(codex.discover())
+                    self.assertEqual(codex.install_status()["state"], "not_wired")
+                    first = codex.read()
+                    self.assertTrue(first["events"])
+                    self.assertNotIn("helpful coding agent", " ".join(e.get("prompt", "") for e in first["events"]))
+                    self.assertEqual(codex.read(first["cursor"])["events"], [])
+                    lines = [
+                        f"{'user' if e['hook_event_name'] == 'UserPromptSubmit' else 'assistant'}: {e['prompt']}"
+                        for e in first["events"]
+                        if e["hook_event_name"] in ("UserPromptSubmit", "AssistantMessage")
+                    ]
+                    with patch.object(m, "git_autocommit"), \
+                            patch.object(m, "embed_text", side_effect=_forbid_model):
+                        cap = api.capture_session("\n".join(lines), project="codex_demo",
+                                                  session_id="m41-codex", date="2026-09-13", embed=False)
+                    self.assertTrue(cap["stored"])
+                    chits = api.recall("invoice endpoint time out", project="codex_demo", k=5, xrerank=False)
+                    self.assertTrue(any("invoice" in h["description"] for h in chits), repr(chits))
 
-                # 3) Cursor: unavailable without export -> export configured -> offline capture -> MCP pack.
-                cursor_unavail = hosts.get("cursor").install_status()
-                self.assertEqual(cursor_unavail["state"], "unavailable")
-                self.assertIn("vscdb", cursor_unavail["detail"])
-                self.assertIn("mcp", cursor_unavail["detail"].lower())
+                    # 3) Cursor: unavailable without export -> export configured -> offline capture -> MCP pack.
+                    cursor_unavail = hosts.get("cursor").install_status()
+                    self.assertEqual(cursor_unavail["state"], "unavailable")
+                    self.assertIn("vscdb", cursor_unavail["detail"])
+                    self.assertIn("mcp", cursor_unavail["detail"].lower())
 
-                cur_dir = tmp / "cursor-export"
-                cur_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(FIXTURES / "cursor-export.json", cur_dir / "chat.json")
-                cursor = hosts.get("cursor")
-                self.assertEqual(cursor.install_status()["state"], "not_wired")
-                cur_events = cursor.read()["events"]
-                cur_lines = [
-                    f"{'user' if e['hook_event_name'] == 'UserPromptSubmit' else 'assistant'}: {e['prompt']}"
-                    for e in cur_events
-                    if e["hook_event_name"] in ("UserPromptSubmit", "AssistantMessage")
-                ]
-                with patch.object(m, "git_autocommit"), \
-                        patch.object(m, "embed_text", side_effect=_forbid_model):
-                    ccap = api.capture_session("\n".join(cur_lines), project="cursor_demo",
-                                               session_id="m41-cursor", date="2026-09-14", embed=False)
-                self.assertTrue(ccap["stored"])
-                mcp_out, is_err = mcp_server._tool_memory_search({
-                    "query": "invoice endpoint time out",
-                    "project": "cursor_demo",
-                    "k": 5,
-                    "evidence_pack": True,
-                })
-                self.assertFalse(is_err, mcp_out)
-                self.assertIn("[S1 |", mcp_out)
-                self.assertIn("invoice", mcp_out)
+                    cur_dir = tmp / "cursor-export"
+                    cur_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(FIXTURES / "cursor-export.json", cur_dir / "chat.json")
+                    cursor = hosts.get("cursor")
+                    self.assertEqual(cursor.install_status()["state"], "not_wired")
+                    cur_events = cursor.read()["events"]
+                    cur_lines = [
+                        f"{'user' if e['hook_event_name'] == 'UserPromptSubmit' else 'assistant'}: {e['prompt']}"
+                        for e in cur_events
+                        if e["hook_event_name"] in ("UserPromptSubmit", "AssistantMessage")
+                    ]
+                    with patch.object(m, "git_autocommit"), \
+                            patch.object(m, "embed_text", side_effect=_forbid_model):
+                        ccap = api.capture_session("\n".join(cur_lines), project="cursor_demo",
+                                                   session_id="m41-cursor", date="2026-09-14", embed=False)
+                    self.assertTrue(ccap["stored"])
+                    mcp_out, is_err = mcp_server._tool_memory_search({
+                        "query": "invoice endpoint time out",
+                        "project": "cursor_demo",
+                        "k": 5,
+                        "evidence_pack": True,
+                    })
+                    self.assertFalse(is_err, mcp_out)
+                    self.assertIn("[S1 |", mcp_out)
+                    self.assertIn("invoice", mcp_out)
+                finally:
+                    m._rebase_vault(prev_vault)
 
     def test_filegate_multiprocess_concurrency_preserves_all_captures(self):
         with tempfile.TemporaryDirectory(prefix="nt_m41_conc_") as td:
@@ -391,13 +436,17 @@ class OfflineRebuildAndOnboarding(unittest.TestCase):
             raw_base = json.loads((vault / ".embeddings_cache.json").read_text(encoding="utf-8"))
             self.assertIsInstance(raw_base, dict)
             with _wall.walled_in_process(tmp):
+                prev_vault = m.VAULT
                 m._rebase_vault(vault)
-                full_cache = m.load_embed_cache()
-                self.assertGreaterEqual(len(full_cache), 4, repr(list(full_cache)))
-                hits = api.recall("amber kite", project="conc_demo", k=10, xrerank=False)
-                joined = "\n".join(h["description"] for h in hits)
-                for i in range(4):
-                    self.assertIn(f"amber-kite-{i}", joined, repr(hits))
+                try:
+                    full_cache = m.load_embed_cache()
+                    self.assertGreaterEqual(len(full_cache), 4, repr(list(full_cache)))
+                    hits = api.recall("amber kite", project="conc_demo", k=10, xrerank=False)
+                    joined = "\n".join(h["description"] for h in hits)
+                    for i in range(4):
+                        self.assertIn(f"amber-kite-{i}", joined, repr(hits))
+                finally:
+                    m._rebase_vault(prev_vault)
 
 
 if __name__ == "__main__":
