@@ -175,6 +175,14 @@ class RetrievalDeterminismStressTests(unittest.TestCase):
             api.recall("alpha", "p", 3, xrerank=False, diversify=True)
             fake.assert_called_once_with("alpha", "p", 3, rerank=False, xrerank=False, diversify=True)
 
+        # 4. V2 R2 default contract: auto enables diversify across budgets and reranker modes.
+        with patch.dict(ms.os.environ, {"NEVERTWICE_SESSION_DIVERSIFY": "auto"}, clear=False):
+            self.assertIs(ms._resolve_diversify(None, 10, False, True), True)
+            self.assertIs(ms._resolve_diversify(None, 5, False, False), True)
+            self.assertIs(ms._resolve_diversify(False, 5, False, False), False)
+        with patch.dict(ms.os.environ, {"NEVERTWICE_SESSION_DIVERSIFY": "0"}, clear=False):
+            self.assertIs(ms._resolve_diversify(None, 5, False, False), False)
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False).result

@@ -206,6 +206,13 @@ def _diversify_episodes(hits: list[dict], limit: int) -> list[dict]:
 
 
 def _resolve_diversify(diversify: bool | None, k: int, rerank: bool, xrerank: bool) -> bool:
+    """Resolve per-session episode diversification.
+
+    Explicit ``diversify`` or ``NEVERTWICE_SESSION_DIVERSIFY`` (1/0) always wins.
+    ``auto`` defaults to ``True`` across budgets and reranker modes (V2 2x2 R2
+    ablation: ``xr1_dv1`` achieved ``LB95 > 0`` on Coding tight/wide MRR and tight
+    In-Pack over ``xr0_dv0`` / ``xr1_dv0`` with zero regressions).
+    """
     if diversify is not None:
         return bool(diversify)
     raw = os.environ.get("NEVERTWICE_SESSION_DIVERSIFY", "auto").strip().lower()
@@ -213,7 +220,7 @@ def _resolve_diversify(diversify: bool | None, k: int, rerank: bool, xrerank: bo
         return True
     if raw in ("0", "false", "no", "off"):
         return False
-    return bool(k <= 5 and not (rerank or xrerank))
+    return True
 
 
 def search_core(query: str, project: str | None = None, k: int = 10,
@@ -352,14 +359,11 @@ def search_core(query: str, project: str | None = None, k: int = 10,
                + [_mk(sc, s, r, True) for sc, s, r in text_extra])[:fold_pool]
     # the same pairing the hook's injection path applies (memory_hook.pair_siblings)
     paired = m.pair_siblings(combined, attach=True)
-    # A6.7: per-session episode diversity for a SMALL k (`api.recall` defaults to k=5 and
-    # reaches THIS function, not the hook). Episodes are consecutive chunks of one session, so
-    # at k<=5 a single verbose session could take the whole card while its fourth and fifth
-    # chunks say less than the first two. Take one episode per session in rank order first
-    # (non-episode notes always pass), then fill the remaining slots from the skipped episodes
-    # in rank order. Skipped when a reranker will reorder anyway (the over-fetch pool it sees
-    # must stay wide), and for k>=10, where a wider card wants the session's own follow-ups
-    # more than it wants breadth.
+    # V2 R2 default: per-session episode diversity runs post-rerank across budgets
+    # when `auto` is active (explicit diversify=False / --no-diversify / env=0 turns it off).
+    # Episodes are consecutive chunks of one session; taking one episode per session in
+    # rank order first (non-episode notes always pass) prevents a verbose session from
+    # crowding out other relevant sessions before overflow slots fill back in.
     use_diversify = _resolve_diversify(diversify, k, bool(rerank), bool(xrerank))
     # Decoupled xrerank x diversify (V2):
     # - Neither reranker: apply per-session diversity over `paired` iff `use_diversify`.
