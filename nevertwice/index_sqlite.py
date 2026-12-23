@@ -698,7 +698,7 @@ def iter_candidates(project: str, cross: bool = False,
             terms = " OR ".join(_safe_terms(query)) or '""'
             sql = (f"SELECT {colsn} FROM notes_fts JOIN notes n ON n.stem = notes_fts.stem "
                    f"WHERE notes_fts MATCH ? AND {_where(cross, 'n')} "
-                   f"ORDER BY bm25(notes_fts) LIMIT ?")
+                   f"ORDER BY bm25(notes_fts), n.stem LIMIT ?")
             try:
                 rows = con.execute(sql, (terms, project, limit)).fetchall()
             except sqlite3.Error:
@@ -709,7 +709,7 @@ def iter_candidates(project: str, cross: bool = False,
             # recurring first) instead of an arbitrary cap or a full scan
             rows = con.execute(
                 f"SELECT {cols} FROM notes WHERE {_where(cross)} "
-                "ORDER BY recurrence DESC LIMIT ?", (project, limit)).fetchall()
+                "ORDER BY recurrence DESC, stem LIMIT ?", (project, limit)).fetchall()
             return _rows_to_cands(rows)
         rows = con.execute(f"SELECT {cols} FROM notes WHERE {_where(cross)}",
                            (project,)).fetchall()
@@ -801,7 +801,7 @@ def search(query: str, project: str | None = None, k: int = 10):
                         conf = row[7]
                         mult = 1.0 if conf is None else (0.6 + 0.4 * max(0.0, min(1.0, conf)))
                         scored.append(((sim + boost) * mult, row))
-                scored.sort(key=lambda x: -x[0])
+                scored.sort(key=lambda x: (-x[0], x[1][0]))
                 return [_hit(r, s) for s, r in scored[:k]], "semantic"
             except sqlite3.Error:
                 return [], "semantic-unavailable"

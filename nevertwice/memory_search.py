@@ -14,6 +14,7 @@ back to lexical token overlap over the cached note text (audit H5).
 """
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -185,11 +186,39 @@ def _lexical_only(query: str, project: str | None, k: int, cache: dict,
 #: A low-confidence result is neither: the vectors ran and abstained.
 #: `xrerank_calls` / `rerank_calls`: reorders by the trained cross-encoder / the cloud reranker.
 SEARCH_STATS = {"searches": 0, "recall_degraded": 0, "recall_empty_store": 0,
-                "xrerank_calls": 0, "rerank_calls": 0}
+                "xrerank_calls": 0, "xrerank_fallbacks": 0, "rerank_calls": 0}
+
+
+def _diversify_episodes(hits: list[dict], limit: int) -> list[dict]:
+    """Take at most one episode per session in rank order first, then fill from overflow."""
+    prim: list[dict] = []
+    over: list[dict] = []
+    seen_sess: set[str] = set()
+    for h in hits:
+        sk = _ep_sess_key(h.get("stem", ""))
+        if sk is not None:
+            if sk in seen_sess:
+                over.append(h)
+                continue
+            seen_sess.add(sk)
+        prim.append(h)
+    return (prim + over)[:limit]
+
+
+def _resolve_diversify(diversify: bool | None, k: int, rerank: bool, xrerank: bool) -> bool:
+    if diversify is not None:
+        return bool(diversify)
+    raw = os.environ.get("NEVERTWICE_SESSION_DIVERSIFY", "auto").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(k <= 5 and not (rerank or xrerank))
 
 
 def search_core(query: str, project: str | None = None, k: int = 10,
-                rerank: bool | None = None, xrerank: bool | None = None):
+                rerank: bool | None = None, xrerank: bool | None = None,
+                diversify: bool | None = None):
     """Rank memory notes for a query - calibrated score fusion of semantic (embedding
     cosine) and lexical (BM25), recurrence-boosted, with a pure-lexical fallback when the
     GPU/Ollama is busy. Returns (results, mode); results is a list of dicts. Shared by the
@@ -331,29 +360,33 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     # in rank order. Skipped when a reranker will reorder anyway (the over-fetch pool it sees
     # must stay wide), and for k>=10, where a wider card wants the session's own follow-ups
     # more than it wants breadth.
-    if k <= 5 and not (rerank or xrerank):
-        _prim: list[dict] = []
-        _over: list[dict] = []
-        _seen_sess: set[str] = set()
-        for h in paired:
-            sk = _ep_sess_key(h.get("stem", ""))
-            if sk is not None:
-                if sk in _seen_sess:
-                    _over.append(h)
-                    continue
-                _seen_sess.add(sk)
-            _prim.append(h)
-        results = (_prim + _over)[:pool]
-    else:
+    use_diversify = _resolve_diversify(diversify, k, bool(rerank), bool(xrerank))
+    # Decoupled xrerank x diversify (V2):
+    # - Neither reranker: apply per-session diversity over `paired` iff `use_diversify`.
+    # - xrerank / rerank: pass the wide over-fetched pool into the reranker, then apply
+    #   post-rerank `_diversify_episodes(results, k)` iff `use_diversify` (else `results[:k]`)
+    #   so `(xrerank=True, diversify=True)` governs the final top-k cleanly.
+    if xrerank and len(paired) > 1:                 # trained cross-encoder wins if both set
         results = paired[:pool]
-    if xrerank and len(results) > 1:                 # trained cross-encoder wins if both set
-        results = _ce.reorder(query, results, k)
+        ce_limit = len(results) if use_diversify else k
+        reordered = _ce.reorder(query, results, ce_limit)
         SEARCH_STATS["xrerank_calls"] += 1
-        mode += " + xrerank"
-    elif rerank and len(results) > 1:
-        results = m.rerank_notes(query, results, k=k, project=project)
+        if getattr(_ce, "last_fallback", lambda: False)():
+            SEARCH_STATS["xrerank_fallbacks"] += 1
+            mode += " (xrerank_fallback)"
+        else:
+            mode += " + xrerank"
+        results = _diversify_episodes(reordered, k) if use_diversify else reordered[:k]
+    elif rerank and len(paired) > 1:
+        results = paired[:pool]
+        reordered = m.rerank_notes(query, results, k=(len(results) if use_diversify else k), project=project)
         SEARCH_STATS["rerank_calls"] += 1
         mode += " + rerank"
+        results = _diversify_episodes(reordered, k) if use_diversify else reordered[:k]
+    elif use_diversify:
+        results = _diversify_episodes(paired, k)
+    else:
+        results = paired[:k]
     return with_context(results), mode
 
 
@@ -469,8 +502,12 @@ def main():
         return
 
     try:
-        top, mode = search_core(query, project, k, rerank=("--rerank" in flags) or None,
-                                xrerank=("--xrerank" in flags) or None)
+        div_flag = True if "--diversify" in flags else (False if "--no-diversify" in flags else None)
+        sc_kw = {"rerank": ("--rerank" in flags) or None,
+                 "xrerank": ("--xrerank" in flags) or None}
+        if div_flag is not None:
+            sc_kw["diversify"] = div_flag
+        top, mode = search_core(query, project, k, **sc_kw)
     except m.CacheReadUnavailable:
         if "--json" in flags:
             print("[]")

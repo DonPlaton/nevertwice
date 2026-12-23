@@ -820,8 +820,8 @@ def retrieve_relevant(project: str, query: str, k: int,
     # Calibrated score fusion (default) keeps the signal magnitudes; RRF (legacy / the input
     # shape the posterior ranker expects) discards them. Both degrade to whichever signal exists.
     if RETRIEVAL_FUSION == "rrf" or RANKER == "posterior":
-        sem_rank = [s for s, _ in sorted(sem_scores.items(), key=lambda x: -x[1])]
-        lex_rank = [s for s, _ in sorted(lex_scores.items(), key=lambda x: -x[1])]
+        sem_rank = [s for s, _ in sorted(sem_scores.items(), key=lambda x: (-x[1], x[0]))]
+        lex_rank = [s for s, _ in sorted(lex_scores.items(), key=lambda x: (-x[1], x[0]))]
         weighted = ([(sem_rank, RETRIEVAL_SEM_WEIGHT)] if sem_rank else []) + \
                    ([(lex_rank, 1.0)] if lex_rank else [])
         scores = _rrf_scores([r for r, _ in weighted], weights=[w for _, w in weighted])
@@ -1106,7 +1106,7 @@ def retrieve_cross_project(project: str, query: str, k: int | None = None,
             except (TypeError, ValueError):
                 _qn = None
             scored = [(cosine(qvec, r.get("vec") or [], na=_qn), s) for s, r in cands]
-            sem = [s for sim, s in sorted(scored, key=lambda x: -x[0])
+            sem = [s for sim, s in sorted(scored, key=lambda x: (-x[0], x[1]))
                    if sim > CROSS_PROJECT_SIM_FLOOR]
     lex = []
     qtok = _tokens(query)
@@ -1117,7 +1117,7 @@ def retrieve_cross_project(project: str, query: str, k: int | None = None,
                                     f"{r.get('prevention','')} {s}"))
             if ov >= 2:                       # cross-project needs a stronger signal
                 scored.append((ov, s))
-        lex = [s for _, s in sorted(scored, key=lambda x: -x[0])]
+        lex = [s for _, s in sorted(scored, key=lambda x: (-x[0], x[1]))]
     rankings = [r for r in (sem, lex) if r]
     if not rankings:
         return []

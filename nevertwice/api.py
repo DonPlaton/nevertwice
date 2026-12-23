@@ -68,6 +68,7 @@ CacheWriteUnavailable = m.CacheWriteUnavailable
 
 def recall(query: str, project: str | None = None, k: int = 5,
            *, rerank: bool = False, xrerank: bool | None = None,
+           diversify: bool | None = None,
            expand_relations: bool = False, max_expand: int = 5) -> list[dict]:
     """Rank memory notes for `query`. Returns a list of dicts with keys:
     `score, ntype, project, title, stem, description, prevention`. Empty list
@@ -90,7 +91,11 @@ def recall(query: str, project: str | None = None, k: int = 5,
     if not query or not query.strip():
         return []
     started = time.perf_counter()
-    results, _mode = _search.search_core(query, project, k, rerank=rerank, xrerank=xrerank)
+    _sc_kwargs: dict = {"rerank": rerank, "xrerank": xrerank}
+    if diversify is not None:
+        # Preserve existing `search_core(q, proj, k, rerank=..., xrerank=...)` contract (tests/_test_api.py:62).
+        _sc_kwargs["diversify"] = diversify
+    results, _mode = _search.search_core(query, project, k, **_sc_kwargs)
     if expand_relations and results:
         results = results + m.relation_expand(results, project, max_add=max_expand)
     # `search_latency` had no caller, so its percentiles were computed over an empty sample for

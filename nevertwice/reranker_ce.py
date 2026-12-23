@@ -32,7 +32,12 @@ try:                                     # optional module stays standalone; deg
     MAX_LEN = int(os.environ.get("NEVERTWICE_XRERANK_MAXLEN", "") or 512)
 except ValueError:
     MAX_LEN = 512
-_state = {}
+_state = {"last_fallback": False}
+
+
+def last_fallback() -> bool:
+    """True when the most recent ``reorder()`` degraded to input order without scoring."""
+    return bool(_state.get("last_fallback", False))
 
 
 def _model_cached() -> bool:
@@ -190,14 +195,21 @@ def reorder(query: str, results: list[dict], k: int) -> list[dict]:
     """Re-rank recall result dicts by the cross-encoder and return the top-k, each
     annotated with `xrerank_score`. Degrades safely: if deps are missing, the model
     fails, or scores don't line up, the input order is preserved (truncated to k)."""
+    _state["last_fallback"] = False
     if not results or len(results) <= 1:
         return results[:k]
     try:
         scores = rerank_scores(query, [_note_text(r) for r in results])
     except Exception:
+        _state["last_fallback"] = True
         return results[:k]
     if not scores or len(scores) != len(results):
+        _state["last_fallback"] = True
         return results[:k]
     # return fresh dicts (don't mutate the caller's results in place - audit 2026-06-18)
-    order = sorted(range(len(results)), key=lambda i: -scores[i])[:k]
+    # Deterministic stem tie-break prevents CUDA fp16 / CPU jitter from flipping near-ties (V2 D1).
+    order = sorted(
+        range(len(results)),
+        key=lambda i: (-round(float(scores[i]), 6), str(results[i].get("stem") or "")),
+    )[:k]
     return [{**results[i], "xrerank_score": round(float(scores[i]), 3)} for i in order]
