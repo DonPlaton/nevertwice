@@ -461,6 +461,70 @@ class GuardAstLifecycleTests(unittest.TestCase):
         self.assertGreater(proj_recall, 0.27, f"project_recall={proj_recall:.4f}")
         self.assertLess(ms_per_call, 1.0, f"ms_per_call={ms_per_call:.4f}")
 
+    # ── 5. F1 regression: never invert deterministic guards onto Fix: clauses ─
+
+    def test_code_episodic_guard_never_inverts_to_fix(self):
+        cases = [
+            (
+                {
+                    "stem": "f1-casefold",
+                    "project": "acme",
+                    "title": "AssertionError in cmp.py: return a.lower() == b.lower()",
+                    "desc": (
+                        "Error: AssertionError: failed on German sharp-s | File: cmp.py | "
+                        "Cmd: `pytest cmp.py` | Buggy: `return a.lower() == b.lower()` | "
+                        "Fix: + `return a.casefold() == b.casefold()` | [verified]"
+                    ),
+                    "prevention": "Avoid `return a.lower() == b.lower()`; instead use return a.casefold() == b.casefold().",
+                },
+                "def eq(a, b):\n    return a.lower() == b.lower()\n",
+                "def eq(a, b):\n    return a.casefold() == b.casefold()\n",
+            ),
+            (
+                {
+                    "stem": "f1-dict-get",
+                    "project": "acme",
+                    "title": "AssertionError in cfg.py: return counts[key]",
+                    "desc": (
+                        "Error: AssertionError: defaultdict read mutated | File: cfg.py | "
+                        "Buggy: `return counts[key]` | Fix: + `return counts.get(key, 0)` | [verified]"
+                    ),
+                    "prevention": "Avoid `return counts[key]`; instead use return counts.get(key, 0).",
+                },
+                "def peek(counts, key):\n    return counts[key]\n",
+                "def peek(counts, key):\n    return counts.get(key, 0)\n",
+            ),
+            (
+                {
+                    "stem": "f1-cmd-ignored",
+                    "project": "acme",
+                    "title": "ValueError in parser.py",
+                    "desc": (
+                        "Error: ValueError: bad parse | File: parser.py | "
+                        "Cmd: `pytest tests/test_parser_very_long_command.py` | "
+                        "Fix: + `return line.split(':', 1)` | [verified]"
+                    ),
+                    "prevention": "Avoid splitting without maxsplit.",
+                },
+                "def parse(line):\n    return line.split(':')\n",
+                "def parse(line):\n    return line.split(':', 1)\n",
+            ),
+        ]
+        for note, buggy, fixed in cases:
+            g = guards.propose_from_mistake(note, use_llm=False)
+            if g is None:
+                continue  # abstaining is safe; inverting onto Fix/Cmd is NOT
+            self.assertEqual(
+                guards.check(fixed, project="acme", path="a.py", tool="Write", guards=[g]),
+                [],
+                f"Guard inverted onto FIX for {note['stem']}: pattern={g['pattern']!r}",
+            )
+            if note["stem"] != "f1-cmd-ignored":
+                self.assertTrue(
+                    guards.check(buggy, project="acme", path="a.py", tool="Write", guards=[g]),
+                    f"Guard missed BUGGY line for {note['stem']}: pattern={g['pattern']!r}",
+                )
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False).result

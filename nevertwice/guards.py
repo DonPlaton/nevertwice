@@ -1254,11 +1254,30 @@ def _deterministic_spec(note: dict) -> tuple[str, dict] | None:
     return None
 
 
+_BUGGY_CLAUSE_RE = re.compile(r"\bBuggy:\s*`([^`]{3,90})`")
+_NON_BUG_CLAUSE_RE = re.compile(r"\b(?:Fix:\s*\+?|Cmd:)\s*`[^`]*`")
+
+
 def _deterministic_token_pattern(note: dict) -> str | None:
-    """Fallback: lift the most distinctive code-like token from the mistake."""
+    """Fallback: lift the most distinctive buggy code token from the mistake.
+
+    For ``code-episodic`` notes whose ``desc`` holds structured ``Buggy: `...` `` /
+    ``Fix: + `...` `` / ``Cmd: `...` `` clauses, prefer ``Buggy:`` directly and scrub
+    ``Fix:``/``Cmd:`` clauses before general scanning so guards never invert onto fixes.
+    """
+    desc = note.get("desc", "") or ""
+    bug_mo = _BUGGY_CLAUSE_RE.search(desc)
+    if bug_mo:
+        bug_cand = bug_mo.group(1).strip()
+        if bug_cand and len(bug_cand) >= 3 and not _is_bare_filename(bug_cand):
+            pat = re.escape(bug_cand)
+            if safe_pattern(pat):
+                return pat
     for fname in ("desc", "title", "prevention"):
         text = note.get(fname, "") or ""
         is_prev = fname == "prevention"
+        if fname == "desc":
+            text = _NON_BUG_CLAUSE_RE.sub(" ", text)
         best = None
         for mobj in _CODEISH.finditer(text):
             cand = next((g for g in mobj.groups() if g), "").strip()
