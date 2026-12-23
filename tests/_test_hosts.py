@@ -70,6 +70,7 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 FIXTURE_FOR = {
     "claude-code": "claude-code.jsonl",
     "codex": "codex.jsonl",
+    "opencode": "opencode.json",
     "cursor": "cursor-export.json",
     "generic-jsonl": "generic.jsonl",
 }
@@ -87,9 +88,9 @@ def normalized(name: str) -> list[dict]:
 def test_every_adapter_answers_all_five_questions() -> None:
     print("\n- the contract is five questions, and every adapter answers them -")
     adapters = hosts.registry()
-    check("four adapters are registered", len(adapters) == 4,
+    check("five adapters are registered", len(adapters) == 5,
           str([a.name for a in adapters]))
-    check("they are the four D6 names",
+    check("they are the five host names",
           {a.name for a in adapters} == set(FIXTURE_FOR),
           str(sorted(a.name for a in adapters)))
     for adapter in adapters:

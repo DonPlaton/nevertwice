@@ -414,7 +414,8 @@ def configure_profile() -> str | None:
         print(f"[profile] --profile expects a comma-list of {sorted(valid)}; got {raw!r} - skipped")
         return None
     value = ",".join(dict.fromkeys(parts))         # dedup, preserve order
-    envf = PKG / ".env"
+    env_override = os.environ.get("NEVERTWICE_ENV_FILE")
+    envf = Path(env_override) if env_override else (PKG / ".env")
     kept = []
     if envf.exists():
         kept = [l for l in envf.read_text(encoding="utf-8").splitlines()

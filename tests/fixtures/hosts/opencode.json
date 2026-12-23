@@ -1,0 +1,8 @@
+{
+  "id": "ses_fixture01",
+  "directory": "/srv/billing",
+  "messages": [
+    {"role": "user", "text": "why does the invoice endpoint time out on large accounts"},
+    {"role": "assistant", "text": "It is an N+1 query: each invoice re-fetches its line items."}
+  ]
+}

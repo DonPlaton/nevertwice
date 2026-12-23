@@ -762,6 +762,7 @@ ALLOWLIST: dict[str, str] = {
     "NEVERTWICE_DOTENV": "a mode switch ('explicit' = read only NEVERTWICE_ENV_FILE), not a path; sandbox_guard.isolate() sets it",
     "NEVERTWICE_EXTRACT_MODE": "a mode-selector string (code/all/auto/episodic/code-episodic), not a path",
     "NEVERTWICE_COVERAGE_GATE": "a mode-selector string (entities/strict/off) for the entity/file-coverage abstention gate",
+    "NEVERTWICE_SESSION_DIVERSIFY": "a mode-selector string (auto/1/0) for per-session episode diversification",
     "NEVERTWICE_EPISODIC_INDEX": "a boolean flag string (index dated speaker turns as a second recall tier)",
     "NEVERTWICE_TELEMETRY_READONLY": "a boolean flag string (a read must not mutate the store; sandbox_guard sets 0)",
     "NEVERTWICE_SANDBOX": "a boolean flag string (sandbox_guard.isolate marks a sandboxed/sealed store)",
@@ -776,6 +777,7 @@ ALLOWLIST: dict[str, str] = {
     # -- deliberately-not-pinned PATHS: see tests/_wall.py's module docstring --
     "APPDATA": "a real path, deliberately NOT pinned directly - it also governs Windows user-site package resolution, and pinning it broke `import pytest` in every child process (measured). Mitigated at the adapter level instead: NEVERTWICE_CURSOR_EXPORT and NEVERTWICE_VSCODE_GLOBALSTORAGE_ROOT ARE pinned, and both are checked before this.",
     "XDG_CONFIG_HOME": "unlike APPDATA, NOT measured to break anything - Python's user site on Linux is ~/.local/lib/pythonX.Y/site-packages and on macOS ~/Library/Python/X.Y, never XDG_CONFIG_HOME. Kept unpinned for the CORRECT reason instead: both readers (hosts.py:615 CursorAdapter.roots(), watch.py:112 _vscode_globalstorage_bases()) consult it only in the `else` branch AFTER their own NEVERTWICE_* override is checked, and the wall pins both overrides (NEVERTWICE_CURSOR_EXPORT, NEVERTWICE_VSCODE_GLOBALSTORAGE_ROOT) - so under walled(), that `else` branch is never reached at all. test_every_host_adapter_and_watch_base_resolves_inside_the_wall is the evidence: it drives both readers end to end and both resolve inside tmp.",
+    "XDG_DATA_HOME": "consulted by _agent_discovery.opencode_roots() only AFTER NEVERTWICE_OPENCODE_HOME, which _wall.py pins directly inside tmp.",
 }
 
 
@@ -912,7 +914,9 @@ def test_walled_covers_or_allowlists_every_env_name_in_the_package() -> None:
                        "NEVERTWICE_EXTRACT_MODE", "NEVERTWICE_EPISODIC_INDEX",
                        "NEVERTWICE_TELEMETRY_READONLY", "NEVERTWICE_SANDBOX",
                        # V1.1 (2026-12): entity/file-coverage abstention gate mode
-                       "NEVERTWICE_COVERAGE_GATE"}
+                       "NEVERTWICE_COVERAGE_GATE",
+                       # V2/V3.1 (2026-12): session diversify switch + OpenCode discovery roots
+                       "NEVERTWICE_SESSION_DIVERSIFY", "NEVERTWICE_OPENCODE_HOME", "XDG_DATA_HOME"}
     expected_total = 168 - len(expected_lost) + len(expected_gained)
     check(f"this scanner finds {len(all_names)} names - every difference from the auditor's "
           f"168 named above: {len(expected_gained)} gained, {len(expected_lost)} lost "

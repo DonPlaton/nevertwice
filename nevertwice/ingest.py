@@ -55,6 +55,10 @@ try:
 except ImportError:                 # run as a script, not as a package
     import memory_hook as m
 import docparse                  # .pdf/.docx/.html/.md → text, so any document is ingestible
+try:
+    from . import _agent_discovery as _ad
+except ImportError:                 # run as a script, not as a package
+    import _agent_discovery as _ad  # noqa: E402
 
 # DoS guard for --dir sweeps: skip files larger than this (a swept dir could hold a
 # huge/sparse file that would block the vault lock for the whole read). audit 2026-06-18.
@@ -92,7 +96,9 @@ def _flatten_agent_jsonl(text: str) -> str:
             body = " ".join(p for p in parts if p).strip()
         else:
             body = _s(content).strip()
-        if role in ("user", "assistant") and body:
+        if role == "user" and body and _ad.is_meaningful_prompt(body):
+            out.append(f"{role}: {body}")
+        elif role == "assistant" and body:
             out.append(f"{role}: {body}")
         # capture the technical substance too - tool calls and their output are where the
         # real work (and the mistakes worth remembering) live (fix-review R3)
@@ -329,19 +335,22 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
             continue
         raw = None                                 # the whole file - UNWATERMARKED path only
         head_chars, tail, over_cap = 0, "", False  # the streamed prefix proof and the delta
+        oversized_tail = False                     # tail-scanned oversized .jsonl (no prefix proof)
         head_h = hashlib.sha1()                    # running hash over everything consumed
         want = 0
         try:
             if st_size > MAX_SWEEP_BYTES and not rec:
-                # DoS guard: skip a huge UNWATERMARKED file (mining it whole would block the
-                # vault lock). Say WHICH file, so an oversized session isn't silently absent
-                # forever with no clue why (critic R3: a real 16.8MB Codex session was
-                # invisibly excluded). A watermarked file is exempt from the stat-gate: only
-                # its DELTA is mined, and the delta gets its own cap below.
-                print(f"[ingest] skip {f.name}: {st_size} bytes > cap {MAX_SWEEP_BYTES} "
-                      f"(raise NEVERTWICE_MAX_SWEEP_BYTES)", file=sys.stderr)
-                skipped += 1                              # rather than block the lock on it
-                continue
+                if suffix == ".jsonl":
+                    # Tail-scan oversized unwatermarked JSONL sessions (V3.1) instead of
+                    # silently dropping them forever. Skip prefix-watermark advance below.
+                    raw = _ad.tail_text(f, window=MAX_SWEEP_BYTES)
+                    tail = raw
+                    oversized_tail = True
+                else:
+                    print(f"[ingest] skip {f.name}: {st_size} bytes > cap {MAX_SWEEP_BYTES} "
+                          f"(raise NEVERTWICE_MAX_SWEEP_BYTES)", file=sys.stderr)
+                    skipped += 1                              # rather than block the lock on it
+                    continue
             if rec:
                 # A watermarked file is by construction a plain-text format, and
                 # docparse's separate MAX_DOC_BYTES gate raised DocError BEFORE the
@@ -353,7 +362,7 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
                 want = want if isinstance(want, int) and want > 0 else 0
                 head_chars, head_h, tail, over_cap = _read_watermarked(f, want,
                                                                        MAX_SWEEP_BYTES)
-            else:
+            elif not oversized_tail:
                 raw = docparse.extract_text(f)            # .pdf/.docx/.html → text; else raw read
                 tail = raw
         except docparse.DocError as e:                    # missing PDF dep / corrupt doc - skip, don't abort
@@ -483,7 +492,7 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
         # Advance the watermark only when the pipeline CONSUMED the text - process_session
         # marks the db on success and on deliberate skips, but an extraction failure leaves
         # the sid unmarked for retry, and the watermark must retry with it.
-        if delta_capable and sid in db:
+        if delta_capable and not oversized_tail and sid in db:
             _advance(hp, consumed_chars, consumed_hash, f, wm_size)
         if max_new and new >= max_new:         # bound lock-hold per cycle; rest caught next sweep
             break

@@ -147,10 +147,23 @@ def known_targets() -> list[Target]:
     # (audit 2026-06-18). Deterministic per-agent labels are safe; add an agent name to
     # NEVERTWICE_LOCAL_ONLY to keep that agent's captures off any cloud backend.
 
-    # Codex CLI - JSONL rollouts under ~/.codex
-    for d in (home / ".codex" / "sessions", home / ".codex" / "history"):
+    # Codex CLI - JSONL rollouts under NEVERTWICE_CODEX_HOME or ~/.codex
+    codex_env = os.environ.get("NEVERTWICE_CODEX_HOME")
+    codex_base = Path(codex_env) if codex_env else home / ".codex"
+    for d in (codex_base / "sessions", codex_base / "history"):
         if d.is_dir():
             out.append(Target("codex", d, ["*.jsonl"], True, "codex"))
+
+    # OpenCode - shared read-only SQLite opencode.db (and legacy JSON fallback)
+    try:
+        from . import _agent_discovery as _ad
+    except ImportError:
+        import _agent_discovery as _ad  # type: ignore[no-redef]
+    for oc_root in _ad.opencode_roots():
+        if oc_root.is_dir() and (
+            (oc_root / "opencode.db").is_file() or (oc_root / "storage" / "session").is_dir()
+        ):
+            out.append(Target("opencode", oc_root, ["opencode.db"], False, "opencode"))
 
     # Gemini CLI - JSON session logs under ~/.gemini/tmp
     g = home / ".gemini" / "tmp"
@@ -247,16 +260,27 @@ def poll_cycle(targets: list[Target]) -> int:
     # Read-only over the agents' log dirs, and on a large one the slowest thing in the cycle
     # that is not an extraction. It has no business inside the store's lock.
     work: list[tuple[Target, list]] = []
+    oc_work: list[tuple[Target, list[dict]]] = []
+    now = time.time()
     for t in targets:
         if not t.dir.is_dir():
             continue
+        if t.agent == "opencode":
+            try:
+                from . import _agent_discovery as _ad
+            except ImportError:
+                import _agent_discovery as _ad  # type: ignore[no-redef]
+            cutoff = (now - SETTLE_S) if SETTLE_S else None
+            sessions = _ad.read_opencode_sessions(t.dir, max_time_s=cutoff)
+            if sessions:
+                oc_work.append((t, sessions))
+            continue
         files = ig.collect_transcripts(t.dir, t.globs, t.recursive)
         if SETTLE_S:                           # skip files still being written (see SETTLE_S)
-            now = time.time()
             files = [f for f in files if _mtime_ok(f, now)]
         if files:
             work.append((t, files))
-    if not work:
+    if not work and not oc_work:
         return 0
     if not m.acquire_lock(timeout_s=30):       # short: never starve the Claude Code hook
         return 0
@@ -268,6 +292,7 @@ def poll_cycle(targets: list[Target]) -> int:
         # budget: the budget is a promise about the HOLD, and the tail is part of the hold.
         deadline = took + max(0.0, MAX_LOCK_S - min(HOUSEKEEPING_RESERVE_S, MAX_LOCK_S * 0.2))
         db = m.load_processed()
+        db_dirty = False
         for t, files in work:
             budget = MAX_PER_CYCLE - total_new  # share the per-cycle cap across targets
             if budget <= 0 or time.monotonic() >= deadline:
@@ -282,6 +307,49 @@ def poll_cycle(targets: list[Target]) -> int:
                 total_new += new
                 print(f"[watch] {t.agent}: {new} new, {stored} produced memory"
                       + (f", {errors} errors" if errors else "") + f" ({t.dir})", flush=True)
+        for t, sessions in oc_work:
+            budget = MAX_PER_CYCLE - total_new
+            if budget <= 0 or time.monotonic() >= deadline:
+                break
+            oc_new = oc_stored = 0
+            for sess in sessions:
+                if oc_new >= budget or time.monotonic() >= deadline:
+                    break
+                sid = sess["session_id"]
+                stamp = int(sess.get("time_updated_s") or 0)
+                key = f"opencode-{sid}-{stamp}"
+                if key in db:
+                    continue
+                lines = [
+                    f"{msg['role']}: {msg['text']}"
+                    for msg in (sess.get("messages") or [])
+                    if msg.get("text")
+                ]
+                if not lines:
+                    db[key] = True
+                    db_dirty = True
+                    continue
+                transcript = "\n\n".join(lines)
+                stored = m.process_session(
+                    key,
+                    str(sess.get("directory") or t.dir),
+                    str(sess.get("source_path") or (t.dir / "opencode.db")),
+                    "watch",
+                    db,
+                    agent="opencode",
+                    transcript_text=transcript,
+                    project_override=t.project or "opencode",
+                )
+                db[key] = True
+                db_dirty = True
+                oc_new += 1
+                if stored:
+                    oc_stored += 1
+            if oc_new:
+                total_new += oc_new
+                print(f"[watch] opencode: {oc_new} new, {oc_stored} produced memory ({t.dir})", flush=True)
+        if db_dirty and hasattr(m, "save_processed"):
+            m.save_processed(db)
         if total_new:                          # only touch the index/git when work happened
             m.rebuild_index()
             m.archive_old_sessions()

@@ -94,6 +94,7 @@ ENV_FILE_VAR = "NEVERTWICE_ENV_FILE"
 #: `APPDATA`/`XDG_CONFIG_HOME` themselves - see the module docstring for why those stay out.
 ADAPTER_ROOT_VARS = {
     "NEVERTWICE_CODEX_HOME": "codex-home",
+    "NEVERTWICE_OPENCODE_HOME": "opencode-home",
     "NEVERTWICE_CURSOR_EXPORT": "cursor-export",
     "NEVERTWICE_VSCODE_GLOBALSTORAGE_ROOT": "vscode-globalstorage",
 }

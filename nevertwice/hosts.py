@@ -52,6 +52,10 @@ try:
     from . import hookwire
 except ImportError:                 # run as a script, not as a package
     import hookwire  # noqa: E402
+try:
+    from . import _agent_discovery as _ad
+except ImportError:                 # run as a script, not as a package
+    import _agent_discovery as _ad  # noqa: E402
 
 SCHEMA_VERSION = 2
 
@@ -331,7 +335,7 @@ class ClaudeCodeAdapter(HostAdapter):
             message = obj.get("message") if isinstance(obj.get("message"), dict) else obj
             role = message.get("role") or obj.get("type")
             body = _text(message.get("content"))
-            if role == "user" and body:
+            if role == "user" and body and _ad.is_meaningful_prompt(body):
                 out.append(event("UserPromptSubmit", session_id=session, cwd=cwd, prompt=body))
             elif role == "assistant" and body:
                 out.append(event("AssistantMessage", session_id=session, cwd=cwd, prompt=body))
@@ -568,7 +572,7 @@ class CodexAdapter(HostAdapter):
                 continue                      # scaffolding, never content
             role = payload.get("role")
             body = _text(payload.get("content"))
-            if role == "user" and body:
+            if role == "user" and body and _ad.is_meaningful_prompt(body):
                 out.append(event("UserPromptSubmit", session_id=session, cwd=cwd, prompt=body))
             elif role == "assistant" and body:
                 out.append(event("AssistantMessage", session_id=session, cwd=cwd, prompt=body))
@@ -698,9 +702,112 @@ class GenericJsonlAdapter(HostAdapter):
         return out
 
 
+# ── OpenCode ────────────────────────────────────────────────────────────
+
+class OpenCodeAdapter(HostAdapter):
+    """OpenCode stores sessions in read-only `opencode.db` SQLite (or legacy JSON store).
+
+    Cursors are keyed by `(session_id, time_updated_s)` rather than `opencode.db`'s shared
+    file mtime, so a live session updating the DB never hides or re-mines settled siblings.
+    """
+
+    name = "opencode"
+    fmt = "SQLite `opencode.db` (read-only) with legacy `storage/session/*.json` fallback"
+    globs = ("opencode.db", "*.json")
+
+    def roots(self) -> list[Path]:
+        return _ad.opencode_roots()
+
+    def _raw_sessions(self) -> list[dict]:
+        sessions: list[dict] = []
+        for root in self.roots():
+            if root.is_dir():
+                sessions.extend(_ad.read_opencode_sessions(root))
+        return sessions
+
+    def sessions(self) -> list[Path]:
+        found: list[Path] = []
+        for root in self.roots():
+            db = root / "opencode.db"
+            if db.is_file():
+                found.append(db)
+            leg = root / "storage" / "session"
+            if leg.is_dir():
+                found.extend(sorted(leg.rglob("*.json")))
+        return found
+
+    def normalize(self, raw: str, *, source: Path | None = None) -> list[dict]:
+        """Normalize an OpenCode JSON session fixture (`{id, directory, messages: [{role, text}]}`)."""
+        session = source.stem if source else ""
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return []
+        if not isinstance(data, dict):
+            return []
+        session = str(data.get("session_id") or data.get("id") or session)
+        cwd = str(data.get("directory") or data.get("cwd") or "")
+        messages = data.get("messages") if isinstance(data.get("messages"), list) else []
+        out = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "")
+            body = _text(msg.get("text") if "text" in msg else msg.get("content"))
+            if role == "user" and body and _ad.is_meaningful_prompt(body):
+                out.append(event("UserPromptSubmit", session_id=session, cwd=cwd, prompt=body))
+            elif role == "assistant" and body:
+                out.append(event("AssistantMessage", session_id=session, cwd=cwd, prompt=body))
+        return out
+
+    def read(self, cursor: dict | None = None, *, limit: int = 50) -> tuple[list[dict], dict]:
+        prev = dict(cursor or {})
+        nxt = dict(prev)
+        events: list[dict] = []
+        emitted_sessions = 0
+        for sess in self._raw_sessions():
+            if emitted_sessions >= limit:
+                break
+            sid = sess["session_id"]
+            stamp = round(float(sess.get("time_updated_s") or 0.0), 3)
+            marker = f"{stamp}:{len(sess.get('messages') or [])}"
+            if prev.get(sid) == marker:
+                continue
+            raw_json = json.dumps(
+                {
+                    "session_id": sid,
+                    "directory": sess.get("directory") or "",
+                    "messages": sess.get("messages") or [],
+                },
+                ensure_ascii=False,
+            )
+            evs = self.normalize(raw_json, source=sess.get("source_path"))
+            if evs:
+                events.extend(evs)
+                emitted_sessions += 1
+            nxt[sid] = marker
+        return events, nxt
+
+    def install_status(self) -> dict:
+        found = self.sessions()
+        if found:
+            return {
+                "host": self.name,
+                "state": "not_wired",
+                "detail": "OpenCode store found; swept read-only via watch/hosts without modifying opencode.db",
+                "evidence": [str(p) for p in found[:5]],
+            }
+        return {
+            "host": self.name,
+            "state": "unavailable",
+            "detail": "OpenCode data directory was not found (set NEVERTWICE_OPENCODE_HOME to override)",
+            "evidence": [str(r) for r in self.roots()],
+        }
+
+
 # ── the registry ────────────────────────────────────────────────────────
 
-_ADAPTERS = (ClaudeCodeAdapter, CodexAdapter, CursorAdapter, GenericJsonlAdapter)
+_ADAPTERS = (ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter, CursorAdapter, GenericJsonlAdapter)
 
 
 def registry() -> list[HostAdapter]:

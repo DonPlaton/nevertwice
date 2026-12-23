@@ -37,6 +37,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import config as _cfg
+import _agent_discovery as _ad
 
 SCHEMA_VERSION = 1
 
@@ -595,17 +596,23 @@ def check_scheduler(vault: Path, now: float | None = None) -> dict:
 
 # ── the report ────────────────────────────────────────────────────────
 
-def run(vault=None, *, settings=None, probe: bool = False, now: float | None = None) -> dict:
+def run(vault=None, *, settings=None, probe: bool = False, live: bool = False,
+        now: float | None = None) -> dict:
     """Every check, in a fixed order, as a schema-stable dictionary."""
     store = _vault(vault)
-    settings_path = Path(settings) if settings else Path.home() / ".claude" / "settings.json"
+    if settings:
+        settings_path = Path(settings)
+    else:
+        import hookwire  # noqa: PLC0415 - stdlib-only sibling, keeps walled/override paths honest
+        settings_path = hookwire.settings_path()
+    do_probe = bool(probe or live)
     checks = [
         check_store_writable(store),
         check_store_schema(store),
         check_hook_registration(settings_path),
         check_capture_freshness(store, now),
         check_extraction_yield(store),
-        check_extractor(probe),
+        check_extractor(do_probe),
         check_embedding_space(store),
         check_twin_calibration(),
         check_index_age(store, now),
@@ -615,9 +622,11 @@ def run(vault=None, *, settings=None, probe: bool = False, now: float | None = N
         check_list_fields(store),
         check_package_matches_repo(),
     ]
+    if live:
+        checks.extend(_ad.build_live_doctor_checks(store, _cfg))
     summary = {status: sum(1 for c in checks if c["status"] == status)
                for status in STATUSES}
-    return {"schema_version": SCHEMA_VERSION, "vault": str(store), "probed": bool(probe),
+    return {"schema_version": SCHEMA_VERSION, "vault": str(store), "probed": do_probe,
             "checks": checks, "summary": summary}
 
 
@@ -643,7 +652,7 @@ def main(argv: list | None = None) -> int:
     if "--help" in argv or "-h" in argv:
         print(__doc__.strip())
         return 0
-    report = run(probe="--probe" in argv)
+    report = run(probe="--probe" in argv, live="--live" in argv)
     print(json.dumps(report, ensure_ascii=False, indent=1) if "--json" in argv
           else render(report))
     return 1 if report["summary"][FAIL] else 0
