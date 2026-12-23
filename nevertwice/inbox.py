@@ -179,7 +179,7 @@ def build(project: str | None = None, *, limit: int = 40) -> dict:
         guards = [g for g in guards
                   if not (g.get("scope") or {}).get("project")
                   or (g.get("scope") or {}).get("project") == slug]
-    by_status: dict[str, list] = {"blocking": [], "advisory": [], "retired": []}
+    by_status: dict[str, list] = {"blocking": [], "advisory": [], "advisory-quiet": [], "retired": []}
     for guard in guards:
         by_status.setdefault(guard.get("status", "advisory"), []).append(_guard_row(guard))
     for rows in by_status.values():
@@ -205,6 +205,7 @@ def build(project: str | None = None, *, limit: int = 40) -> dict:
                   "stale_after_days": STALE_DAYS},
         "counts": {"blocking": len(by_status["blocking"]),
                    "advisory": len(by_status["advisory"]),
+                   "advisory-quiet": len(by_status["advisory-quiet"]),
                    "retired": len(by_status["retired"]),
                    "contradictions": len(contradictions),
                    "orphaned_guards": len(orphaned),
@@ -423,17 +424,20 @@ def _earned(row: dict) -> str:
 
 def render(screen: dict) -> str:
     counts = screen["counts"]
+    quiet_n = counts.get("advisory-quiet", 0)
+    quiet_part = f"{quiet_n} quiet · " if quiet_n else ""
     out = [
         "",
         f"  Intervention inbox - {screen['project']} - {screen['generated']}",
         "  " + "-" * 74,
         f"  {counts['blocking']} blocking · {counts['advisory']} advisory · "
+        f"{quiet_part}"
         f"{counts['retired']} retired · {counts['contradictions']} unresolved "
         f"contradiction(s) · {counts['orphaned_guards']} orphaned · "
         f"{counts['unconfirmed_notes']} unconfirmed",
         "",
     ]
-    for status in ("blocking", "advisory", "retired"):
+    for status in ("blocking", "advisory", "advisory-quiet", "retired"):
         rows = screen["guards"][status]
         if not rows:
             continue

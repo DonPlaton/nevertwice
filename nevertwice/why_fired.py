@@ -199,7 +199,7 @@ def _policy(guard: dict) -> dict:
         "retire_at": _guards.M_RETIRE,
         "demotion": (f"{max(0, _guards.M_RETIRE - opposing)} more {unit} "
                      f"demote this a rung ("
-                     f"{'blocking -> advisory' if status == 'blocking' else 'advisory -> retired'})"),
+                     f"{'blocking -> advisory' if status == 'blocking' else 'advisory-quiet -> retired' if status == 'advisory-quiet' else 'advisory -> retired'})"),
         "overrides": list(guard.get("overrides") or []),
         "rule": ("K distinct-session corroborations promote, M distinct opposing sessions "
                  "demote one rung; the counts decide, never the confidence estimate"),

@@ -491,6 +491,27 @@ def why_fired(guard_id: str, action_text: str = "", *, project: str | None = Non
                         deep=deep)
 
 
+def guard_restore(guard_id: str, *, reason: str = "manual restore") -> dict | None:
+    """Reversibly restore an ``advisory-quiet`` or ``retired`` guard back to ``advisory``."""
+    return _guards.restore_guard(guard_id, reason=reason)
+
+
+def guard_oracle_outcome(
+    guard_id: str,
+    *,
+    tests_passed: bool,
+    followed: bool = True,
+    override: bool = False,
+    session_id: str | None = None,
+    reason: str | None = None,
+) -> dict | None:
+    """Record an automatic oracle-gated ``helped``/``hurt`` outcome for a guard (V1.2)."""
+    return _guards.record_oracle_outcome(
+        guard_id, tests_passed=tests_passed, followed=followed,
+        override=override, session_id=session_id, reason=reason,
+    )
+
+
 def guard_feedback(guard_id: str, outcome: str, *, session_id: str | None = None,
                    reason: str | None = None) -> dict | None:
     """The Popperian loop: record what happened after a guard fired.

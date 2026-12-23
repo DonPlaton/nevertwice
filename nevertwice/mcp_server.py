@@ -236,6 +236,7 @@ TOOLS = [
                                 "description": "The code/command/diff about to be applied."},
                 "project": {"type": "string", "description": "Limit to one project (optional)."},
                 "path": {"type": "string", "description": "File path being touched (optional)."},
+                "tool": {"type": "string", "description": "Optional tool name (e.g. Edit, Write, Bash)."},
                 "explain": {"type": "boolean",
                             "description": ("Also return WHY each guard fired: the matched span, "
                                             "the past mistake it came from and how often that "
@@ -594,11 +595,12 @@ def _tool_memory_guard_check(args: dict) -> tuple[str, bool]:
         return "error: 'action_text' is required", True
     project = (args.get("project") or "").strip() or None
     path = (args.get("path") or "").strip() or None
+    tool = (args.get("tool") or "").strip() or None
     explain = bool(args.get("explain"))
     try:
         # api.guards_check is the ONE check path (load + check + fired-telemetry) -
         # the hand-rolled copy here had already drifted from it (review 2026-08).
-        hits = _api.guards_check(text, project=project, path=path, explain=explain)
+        hits = _api.guards_check(text, project=project, path=path, tool=tool, explain=explain)
     except Exception as exc:
         return f"error: {type(exc).__name__}", True
     if not hits:

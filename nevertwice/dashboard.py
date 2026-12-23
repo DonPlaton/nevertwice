@@ -350,6 +350,7 @@ def build_html(project=None, days=30, conflicts_limit=40) -> str:
                 origin += f' <span class="tag">seen {rec}x</span>'
             age = w.get("age_days")
             tag = ('<span class="tag">blocking</span>' if w["status"] == "blocking"
+                   else '<span class="dim">advisory-quiet</span>' if w["status"] == "advisory-quiet"
                    else '<span class="dim">advisory</span>')
             parts.append(f'<tr><td>{tag}</td>'
                          f'<td>{_e(w["message"][:90])}<br><span class="dim">{_e(w["id"])} · '

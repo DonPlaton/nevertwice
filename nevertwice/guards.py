@@ -62,7 +62,7 @@ MAX_PATTERN = 200            # ReDoS guard: cap LLM-authored pattern length
 MAX_CHECK_CHARS = 20000      # cap the text we scan, so a huge diff can't stall the hot path
 MAX_LINE_CHARS = 200         # and cap each LINE: backtracking is quadratic in the string a
                              # pattern runs against, so the line is the real unit of cost
-STATUSES = ("advisory", "blocking", "retired")
+STATUSES = ("advisory", "blocking", "advisory-quiet", "retired")
 
 
 def _sibling(name: str):
@@ -305,9 +305,10 @@ def make_guard(pattern: str, message: str, *, project=None, path_glob=None, tool
         "status": "advisory",
         "born_from": list(born_from),
         "born_date": date or datetime.now().strftime("%Y-%m-%d"),
-        "corroborations": 0, "fired": 0, "helped": 0, "false_positives": 0,
+        "corroborations": 0, "fired": 0, "helped": 0, "hurt": 0, "false_positives": 0,
         "seen_sessions": [], "delivered_sessions": [], "last_fired": "",
         "overrides": [],            # learned exceptions: (reason) the agent gave when overriding
+        "oracle_history": [],
     }
     if when:
         guard["when"] = when
@@ -351,58 +352,83 @@ def _scope_matches(g: dict, project, path, tool) -> bool:
         return False
     if sc.get("path_glob") and not (path and _glob_matches(str(path), sc["path_glob"])):
         return False
-    if sc.get("tool") and sc["tool"] != (tool or ""):
-        return False
+    sc_tool = sc.get("tool")
+    if sc_tool:
+        # Bash-scoped guards remain testable when a caller passes neither tool nor path
+        # (e.g. `guards check "git push --force"`), while explicit Edit/Write/path stay refused.
+        if tool is None and path is None and sc_tool == "Bash":
+            return True
+        if sc_tool != (tool or ""):
+            return False
     return True
 
 
+def _split_guard_lines(text: str) -> list[str]:
+    """Split on ``\\r\\n``, ``\\r``, or ``\\n`` only so indices match ``tokenize``/``ast``."""
+    parts = re.split(r"\r\n|\r|\n", text)
+    if parts and parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    return [ln[:MAX_LINE_CHARS] for ln in parts] or [""]
+
+
 def check(action_text: str, *, project=None, path=None, tool=None,
-          guards: list[dict] | None = None) -> list[dict]:
+          guards: list[dict] | None = None, include_quiet: bool = False) -> list[dict]:
     """The hot path. Return the guards that fire for a proposed action - and NOTHING reaches
-    context unless one matches (the token-economy core). Retired guards never fire. Each hit
+    context unless one matches (the token-economy core). Retired guards never fire;
+    ``advisory-quiet`` guards stay silent unless ``include_quiet=True``. Each hit
     is `{id, status, message, scope}`; a `blocking` hit means the agent should stop and either
-    comply or override-with-reason. Pure regex+scope match, input length-capped (no LLM, no
+    comply or override-with-reason. Pure regex + lazy stdlib token/AST prefilter (no LLM, no
     network), so it is cheap enough to run before every action."""
     if not action_text:
         return []
     text = action_text[:MAX_CHECK_CHARS]
-    # Matched line by line, each line capped. Backtracking cost is quadratic in the length of the
-    # string a pattern is run against, not in the total, so scanning one 20,000-character blob let
-    # an ordinary pattern cost seconds: `open\(.*\).*encoding` measured 16 s on a long line, and
-    # even `\w+\s*=\s*\w+` - a perfectly good guard - takes 2.5 s on twenty thousand word
-    # characters. Per line, the same patterns cost a millisecond or two, and the worst case is
-    # bounded by MAX_LINE_CHARS x MAX_CHECK_CHARS instead of MAX_CHECK_CHARS squared. A guard
-    # pattern describes a construct, which lives on a line; a pattern that needs to span lines
-    # would have to say so, and none of the generated ones do.
-    lines = [ln[:MAX_LINE_CHARS] for ln in text.splitlines()] or [""]
+    lines = _split_guard_lines(text)
     if project:
-        project = m.slug_project(project)      # guards are stored under the slugged project name;
-                                               # slug the arg so a raw name ("svc-000") still matches
-                                               # ("svc_000"). Idempotent - slug(slug(x)) == slug(x).
+        project = m.slug_project(project)
     guards = load_guards() if guards is None else guards
     hits = []
+    _py_checked = False
+    _py_ctx = None
+    _guard_ast = None
     for g in guards:
-        if g.get("status") == "retired":
+        status = g.get("status")
+        if status == "retired":
+            continue
+        if status == "advisory-quiet" and not include_quiet:
             continue
         if not _scope_matches(g, project, path, tool):
             continue
         try:
             unless_line = g.get("unless_line")
-            if unless_line:
-                matched = any(re.search(g["pattern"], ln) and not re.search(unless_line, ln)
-                              for ln in lines)
+            when = g.get("when")
+            unless = g.get("unless")
+            if not any(re.search(g["pattern"], ln) for ln in lines):
+                continue
+            # Lazy stdlib token/AST prefilter runs BEFORE raw when/unless/unless_line so
+            # comments or URLs like `# timeout=5` cannot suppress a real Python call.
+            if not _py_checked:
+                _py_checked = True
+                _guard_ast = _sibling("guard_ast")
+                if _guard_ast is not None and _guard_ast.is_python_context(path, tool, text):
+                    _py_ctx = _guard_ast.analyze_python(text)
+            if _py_ctx is not None:
+                if not _guard_ast.match_survives_python_context(
+                    g["pattern"], text, lines,
+                    unless_line=unless_line, unless=unless, when=when, analysis=_py_ctx,
+                ):
+                    continue
             else:
-                matched = any(re.search(g["pattern"], ln) for ln in lines)
-            if matched:
-                when = g.get("when")
+                if unless_line:
+                    if not any(re.search(g["pattern"], ln) and not re.search(unless_line, ln)
+                               for ln in lines):
+                        continue
                 if when and not any(re.search(when, ln) for ln in lines):
                     continue
-                unless = g.get("unless")
                 if unless and any(re.search(unless, ln) for ln in lines):
                     continue
-                hits.append({"id": g["id"], "status": g["status"],
-                             "message": g["message"], "scope": g["scope"]})
-        except re.error:
+            hits.append({"id": g["id"], "status": g["status"],
+                         "message": g["message"], "scope": g["scope"]})
+        except (re.error, RecursionError):
             continue          # a corrupt pattern never breaks the hot path
     # blocking before advisory, so the caller sees the hard stops first
     hits.sort(key=lambda h: 0 if h["status"] == "blocking" else 1)
@@ -476,11 +502,6 @@ def feedback(guard_id: str, outcome: str, *, session_id=None, reason=None,
 
     g["confidence"] = _confidence(g)
     if persist and owns:
-        # The LIFECYCLE write - an outcome, a promotion, a demotion - went straight to
-        # `save_guards`, so the one writer in this module whose loss is a lost decision was the
-        # one writer not serialised. Re-load inside the lock and put this guard back by id, so a
-        # concurrent change to any OTHER guard survives; `LedgerBusy` reaches the surface rather
-        # than letting it report a write that did not happen.
         def _put_back(rows) -> bool:
             target = _find(rows, guard_id)
             if target is None:
@@ -491,6 +512,180 @@ def feedback(guard_id: str, outcome: str, *, session_id=None, reason=None,
 
         persist_under_lock(_put_back, LIFECYCLE_LOCK_S, required=True)
     return g
+
+
+def record_oracle_outcome(
+    guard_id: str,
+    *,
+    tests_passed: bool,
+    followed: bool = True,
+    override: bool = False,
+    session_id: str | None = None,
+    reason: str | None = None,
+    guards: list[dict] | None = None,
+    persist: bool = True,
+) -> dict | None:
+    """Automatic, fast, reversible oracle-gated ``helped``/``hurt`` update (V1.2).
+
+    * ``override=True`` or (``followed=True`` and ``tests_passed=False``): increments ``hurt``,
+      resets ``oracle_helped_since_hurt``, and auto-demotes one rung (``blocking`` -> ``advisory``
+      only with a non-empty ``session_id``; ``advisory`` -> ``advisory-quiet``), clearing
+      ``sessions["against"]`` so prior opposing sessions do not double-penalize.
+    * ``followed=True`` and ``tests_passed=True``: records ``prevented_failure`` (``helped``) and
+      increments ``oracle_helped_since_hurt``; when ``status == "advisory-quiet"`` and
+      ``oracle_helped_since_hurt >= hurt``, auto-restores ``advisory``.
+    * ``retired`` guards are left untouched (use :func:`restore_guard` explicitly).
+    """
+    owns = guards is None
+    _outcomes = _sibling("outcomes")
+    sid = (session_id or "").strip()
+
+    def _apply(rows: list[dict]) -> tuple[dict | None, bool]:
+        g = _find(rows, guard_id)
+        if not g:
+            return None, False
+        old_status = g.get("status", "advisory")
+        if old_status == "retired":
+            return g, False
+        hist = g.setdefault("oracle_history", [])
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+        if override or (followed and not tests_passed):
+            g["hurt"] = int(g.get("hurt") or 0) + 1
+            g["oracle_helped_since_hurt"] = 0
+            outcome_name = "overridden" if override else "false_positive"
+            if _outcomes is not None:
+                _outcomes.record(g, outcome_name, session_id=session_id)
+                _mirror_legacy_counters(g, _outcomes)
+            else:
+                g["false_positives"] = int(g.get("false_positives") or 0) + 1
+            if reason:
+                g.setdefault("overrides", []).append(reason.strip()[:200])
+            demoted = False
+            if old_status == "blocking":
+                if sid:
+                    g["prev_status"] = old_status
+                    g["status"] = "advisory"
+                    demoted = True
+            elif old_status == "advisory":
+                g["prev_status"] = old_status
+                g["status"] = "advisory-quiet"
+                demoted = True
+            if demoted and _outcomes is not None:
+                _sess = _outcomes.block(g)["sessions"]
+                _sess["against"] = []
+                _sess["support"] = []
+            decision = {
+                "action": "oracle_demote" if demoted else "hold",
+                "to": g["status"],
+                "because": (
+                    f"oracle hurt={g['hurt']} ({outcome_name})"
+                    if demoted
+                    else f"oracle hurt={g['hurt']} ({outcome_name}): blocking demotion requires session_id"
+                ),
+            }
+            g["last_decision"] = decision
+            hist.append({"at": stamp, "event": outcome_name, "hurt": g["hurt"], "status": g["status"],
+                         "reason": (reason or "")[:120]})
+            del hist[:-20]
+        elif followed and tests_passed:
+            g["oracle_helped_since_hurt"] = int(g.get("oracle_helped_since_hurt") or 0) + 1
+            if _outcomes is not None:
+                _outcomes.record(g, "prevented_failure", session_id=session_id)
+                _mirror_legacy_counters(g, _outcomes)
+            else:
+                g["helped"] = int(g.get("helped") or 0) + 1
+            since_hurt = int(g.get("oracle_helped_since_hurt") or 0)
+            hurt_val = int(g.get("hurt") or 0)
+            if old_status == "advisory-quiet" and since_hurt >= max(1, hurt_val):
+                g["prev_status"] = "advisory-quiet"
+                g["status"] = "advisory"
+                if _outcomes is not None:
+                    _outcomes.block(g)["sessions"]["against"] = []
+                decision = {
+                    "action": "oracle_restore",
+                    "to": "advisory",
+                    "because": f"oracle_helped_since_hurt={since_hurt} >= hurt={hurt_val}",
+                }
+            else:
+                decision = {
+                    "action": "hold",
+                    "to": g.get("status", "advisory"),
+                    "because": f"oracle helped={g.get('helped', 0)} since_hurt={since_hurt} hurt={hurt_val}",
+                }
+            g["last_decision"] = decision
+            hist.append({"at": stamp, "event": "prevented_failure", "helped": g.get("helped", 0),
+                         "status": g["status"]})
+            del hist[:-20]
+        else:
+            return g, False
+
+        g["confidence"] = _confidence(g)
+        return g, True
+
+    if persist and owns:
+        result_box: list[dict | None] = [None]
+
+        def _locked(rows: list[dict]) -> bool:
+            updated, dirty = _apply(rows)
+            result_box[0] = updated
+            return dirty
+
+        persist_under_lock(_locked, LIFECYCLE_LOCK_S, required=True)
+        return result_box[0]
+
+    rows = load_guards() if owns else guards
+    updated, _dirty = _apply(rows)
+    return updated
+
+
+def restore_guard(
+    guard_id: str,
+    *,
+    reason: str = "manual restore",
+    guards: list[dict] | None = None,
+    persist: bool = True,
+) -> dict | None:
+    """Reversibly restore an ``advisory-quiet`` or ``retired`` guard back to ``advisory``."""
+    owns = guards is None
+    _outcomes = _sibling("outcomes")
+
+    def _apply(rows: list[dict]) -> tuple[dict | None, bool]:
+        g = _find(rows, guard_id)
+        if not g:
+            return None, False
+        old_status = g.get("status", "advisory")
+        if old_status not in ("advisory-quiet", "retired"):
+            return g, False
+        g["prev_status"] = old_status
+        g["status"] = "advisory"
+        g["hurt"] = 0
+        g["oracle_helped_since_hurt"] = 0
+        if _outcomes is not None:
+            _sess = _outcomes.block(g)["sessions"]
+            _sess["against"] = []
+            _sess["support"] = []
+        g["last_decision"] = {"action": "restore", "to": "advisory", "because": reason[:160]}
+        hist = g.setdefault("oracle_history", [])
+        hist.append({"at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                     "event": "restore", "from": old_status, "reason": reason[:120]})
+        del hist[:-20]
+        return g, True
+
+    if persist and owns:
+        result_box: list[dict | None] = [None]
+
+        def _locked(rows: list[dict]) -> bool:
+            updated, dirty = _apply(rows)
+            result_box[0] = updated
+            return dirty
+
+        persist_under_lock(_locked, LIFECYCLE_LOCK_S, required=True)
+        return result_box[0]
+
+    rows = load_guards() if owns else guards
+    updated, _dirty = _apply(rows)
+    return updated
 
 
 def _mirror_legacy_counters(g: dict, _outcomes) -> None:
@@ -756,7 +951,21 @@ _ANTIPATTERN_RULES = [
     (("git", "push", "--force"), r"\bgit\s+push\b[^\n;&|]*\s(?:--force(?!-with-lease)\b|-[a-zA-Z]*f\b)"),
     (("git", "add", "-a"), r"\bgit\s+add\b[^\n;&|]*\s(?:-(?:A|-all)(?=\s|$|[;&|])|\.(?=\s|$|[;&|]))"),
     (("len()", "empty"), r"/\s*len\s*\("),
+    # Universal engineering/ops guard rules (V1.2, each paired in guard_exploits_v2.json).
+    (("acquire_lock", "finally"), r"\bacquire_lock\s*\("),
+    (("pip", "install", "venv"), r"\bpip3?\s+install\b"),
+    (("cd", "compound"), r"\bcd\s+[^\n;&|]+&&"),
+    (("sleep", "foreground"), r"\bsleep\s+(?:[3-9]\d|\d{3,})\b"),
+    (("print", "token"), r"\bprint\s*\([^)\n]*\b(?:token|secret|api_?key|password)\b"),
+    (("hardcoded", "key"), r"""['"](?:sk-|AIza|ghp_|AKIA)[A-Za-z0-9_-]{8,}['"]"""),
 ]
+
+# Optional default scope (path_glob / tool) for anti-pattern rules whose hazard is context-specific.
+_ANTIPATTERN_SCOPE = {
+    r"\bpip3?\s+install\b": {"tool": "Bash"},
+    r"\bcd\s+[^\n;&|]+&&": {"tool": "Bash"},
+    r"\bsleep\s+(?:[3-9]\d|\d{3,})\b": {"tool": "Bash"},
+}
 
 # Context preconditions: when set, at least one scanned line must match.
 _ANTIPATTERN_WHEN = {
@@ -766,20 +975,23 @@ _ANTIPATTERN_WHEN = {
 # Per-line safeguards: suppress only a matching line carrying the safeguard.
 _ANTIPATTERN_UNLESS_LINE = {
     r"yaml\.load\s*\(": r"\bLoader\s*=\s*(?:yaml\.)?(?:Safe|CSafe|Base)Loader\b",
-    r"\b(?:open\s*\([^)]+\)|(?:read|write)_text\s*\([^)]*\))": r"(?:\bencoding\s*=|\bopen\s*\([^,\n]+,\s*(?:mode\s*=\s*)?['\"][rwxat+]*b[rwxat+]*['\"])",
+    r"\b(?:open\s*\([^)]+\)|(?:read|write)_text\s*\([^)]*\))": r"(?:\bencoding\s*=\s*(?!None\b)|\bopen\s*\([^,\n]+,\s*(?:mode\s*=\s*)?['\"][rwxat+]*b[rwxat+]*['\"])",
     r"\bopen\s*\(": r"\bwith\s+[^\n]*\bopen\s*\(",
-    r"\brequests\.(?:get|post|put|patch|delete|head|request)\s*\(": r"\btimeout\s*=",
+    r"\brequests\.(?:get|post|put|patch|delete|head|request)\s*\(": r"\btimeout\s*=\s*(?!None\b)",
     r"\bdatetime\.now\s*\(\s*\)": r"(?:\.astimezone\s*\(|\.date\s*\(\s*\)|\.strftime\s*\(\s*['\"](?![^'\"]*%[HIpMSfzZTcX])[^'\"]*%[Yymd][^'\"]*['\"]\s*\))",
-    r"\bjson\.dumps\s*\(": r"\bensure_ascii\s*=\s*False\b",
+    r"\bjson\.dumps\s*\(": r"(?:\bensure_ascii\s*=\s*False\b|\bprint\s*\(\s*json\.dumps\s*\()",
     r"/\s*len\s*\(": r"(?:/\s*len\s*\(\s*([A-Za-z_]\w*)\s*\)\s+if\s+(?:len\s*\(\s*\1\s*\)|\1\b)[^\n]*\belse\b|max\s*\(\s*1\b|or\s+1\b)",
+    r"\bpip3?\s+install\b": r"(?:(?:\.venv|\bvenv)[/\\][^\n]*\bpython(?:\.exe)?\b[^\n]*-m\s+pip\b|\b(?:Scripts[/\\]python|bin/python[\d.]*)[^\n]*-m\s+pip\b)",
+    r"\bprint\s*\([^)\n]*\b(?:token|secret|api_?key|password)\b": r"^\s*print\s*\(\s*(?:len|bool)\s*\([^(),]+\)\s*\)\s*$",
 }
 
 # Cross-line safeguards: when present on any scanned line, suppress the matching antipattern hit.
 _ANTIPATTERN_UNLESS = {
-    r"\.json\(\)": r"(?:\braise_for_status\s*\(|\.ok\b|\bstatus_code\b)",
+    r"\.json\(\)": r"(?:\braise_for_status\s*\(|\.ok\b|\bstatus_code\s*(?:==|!=|<|>|<=|>=|\bin\b))",
     r"(?:\btorch\.device\s*\(\s*['\"]cpu['\"]\s*\)|\.to\s*\(\s*['\"]cpu['\"]\s*\)|\bdevice\s*=\s*['\"]cpu['\"])": r"\bcuda\.is_available\s*\(",
     r"\.(remove|pop|insert|discard)\s*\(": r"(?:\bfor\s+[^\n]*\bin\s+(?:list|tuple|set)\s*\(|\bfor\s+[^\n]*\bin\s+[^\n]*(?:\.\s*copy\s*\(\s*\)|\[\s*:\s*\]))",
     r"/\s*len\s*\(": r"\bif\s+(?:not\s+[A-Za-z_]\w*\s*:|(?:not\s+)?len\s*\()",
+    r"\bacquire_lock\s*\(": r"\bfinally\s*:",
 }
 
 
@@ -865,14 +1077,185 @@ def _is_bare_filename(cand: str) -> bool:
     return cand.rsplit(".", 1)[-1].lower() in _FILE_EXTS
 
 
-def _deterministic_pattern(note: dict) -> str | None:
-    """A no-LLM fallback: first try the known anti-pattern rules (which match the BUGGY
-    construct precisely), then fall back to lifting the most distinctive code-like token from
-    the mistake. Bare filenames are skipped, and `prevention` only contributes explicit
-    prohibitions or `assert ...` checks so positive fixes never become false-positive guards."""
+_CLI_SKIP_VERBS = frozenset((
+    "cat", "type", "head", "tail", "more", "less", "print", "echo", "read",
+    "open", "forget", "skip", "omit", "miss", "ignore", "drop", "fail",
+    "neglect", "use", "run", "call", "do", "make", "set", "get", "the", "this",
+    "that", "with", "from", "into", "your", "any", "all",
+))
+_CLI_PROHIBIT_LIST_RE = re.compile(
+    r"\b(?:never|do\s+not|don['\u2019]t|avoid)\s+(?:run(?:ning)?|exec(?:ute|uting)?|invoke|invoking)\s+"
+    r"([a-z][a-z0-9_-]{1,20})\s+([a-z][a-z0-9_-]{1,20}(?:\s*/\s*[a-z][a-z0-9_-]{1,20})*)",
+    re.IGNORECASE,
+)
+_CLI_SLASH_FLAG_RE = re.compile(
+    r"(?<![/\w.-])([a-z][a-z0-9_-]{2,20})\s+/([A-Za-z][A-Za-z0-9_]{0,8})\b"
+)
+_CLI_RM_RF_RE = re.compile(
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(?:[\w./-]+/)?([A-Za-z_][A-Za-z0-9_-]{2,32})\b"
+)
+_CLI_GIT_BRANCH_RE = re.compile(
+    r"\b(?:commit|push|checkout|switch)(?:\s+\w+){0,3}\s+(?:on|to|directly\s+to)?\s*"
+    r"(master|main|prod|production|release)\b",
+    re.IGNORECASE,
+)
+_ENV_PAIR_RE = re.compile(
+    r"\b([A-Z][A-Z0-9_]{4,})\b[^\n]{0,36}\b(?:without|alone|missing)\b[^\n]{0,36}\b([A-Z][A-Z0-9_]{4,})\b"
+)
+_SAFEGUARD_FINALLY_RE = re.compile(
+    r"\b([A-Za-z_][\w.]{2,40})\s*\(\s*\)\s+[^\n]{0,32}\bwithout\b[^\n]{0,40}\bfinally\b",
+    re.IGNORECASE,
+)
+_CALL_MENTION_RE = re.compile(r"\b([A-Za-z_][\w.]*)\s*\(")
+
+
+def _infer_path_glob(note: dict) -> str | None:
+    """Infer a coarse role-based ``path_glob`` from a mistake note without repo hardcodes."""
+    blob = f"{note.get('title', '')} {note.get('desc', '')}".lower()
+    if re.search(r"\b(?:on|in|for|from)\s+(?:the\s+)?hook\b|\bhook\s+(?:hot\s+path|stdout|path)\b", blob):
+        return "*hook*.py"
+    if re.search(r"\btests?\b[^\n]{0,24}\b(?:pinned|leaked|isolated|fixture|sandbox)\b", blob):
+        return "*test*.py"
+    return None
+
+
+def _extract_cli_prohibition(note: dict) -> tuple[str, dict] | None:
+    """Synthesize a Bash-scoped guard from general CLI prohibitions in a mistake note.
+
+    Explicitly excludes ``cat``/``type``/dotfiles so bare-filename notes stay ignored.
+    """
+    title = note.get("title", "") or ""
+    desc = note.get("desc", "") or ""
+    prev = note.get("prevention", "") or ""
+    combined = f"{title}\n{desc}\n{prev}"
+
+    # 1. Explicit "never run <cmd> <sub1> / <sub2> / ..." list.
+    for mo in _CLI_PROHIBIT_LIST_RE.finditer(f"{prev}\n{title}\n{desc}"):
+        cmd = mo.group(1).lower()
+        if cmd in _CLI_SKIP_VERBS or cmd.startswith("."):
+            continue
+        subs = [s.strip().lower() for s in mo.group(2).split("/") if s.strip()]
+        subs = [s for s in subs if s and s not in _CLI_SKIP_VERBS and not s.startswith(".")]
+        if not subs:
+            continue
+        sub_alt = "|".join(re.escape(s) for s in subs)
+        pat = rf"\b{re.escape(cmd)}\s+(?:{sub_alt})\b" if len(subs) > 1 else rf"\b{re.escape(cmd)}\s+{sub_alt}\b"
+        if safe_pattern(pat):
+            return pat, {"tool": "Bash"}
+
+    # 2. Destructive recursive delete of a named directory (e.g. `rm -rf <dir>`).
+    mo = _CLI_RM_RF_RE.search(f"{title}\n{desc}")
+    if mo:
+        target = mo.group(1)
+        if target.lower() not in _CLI_SKIP_VERBS:
+            pat = rf"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\b[^\n]*\b{re.escape(target)}\b"
+            if safe_pattern(pat):
+                return pat, {"tool": "Bash"}
+
+    # 3. Single-slash CLI switch mistake (e.g. MSYS path-mangled `<cmd> /PID`).
+    if re.search(r"//[A-Za-z]", prev):
+        for mo in _CLI_SLASH_FLAG_RE.finditer(f"{title}\n{desc}"):
+            cmd, flag = mo.group(1).lower(), mo.group(2)
+            if cmd in _CLI_SKIP_VERBS or cmd.startswith("."):
+                continue
+            pat = rf"\b{re.escape(cmd)}\s+/[A-Za-z]"
+            if safe_pattern(pat):
+                return pat, {"tool": "Bash"}
+
+    # 4. Direct commit/push/checkout on a protected branch name.
+    mo = _CLI_GIT_BRANCH_RE.search(f"{title}\n{desc}")
+    if mo and re.search(r"\bgit\b|\bbranch\b|\bcommit\b|\bpush\b", combined, re.IGNORECASE):
+        br = re.escape(mo.group(1).lower())
+        pat = rf"\bgit\s+(?:checkout|switch)\s+{br}\b|\bgit\s+push\s+\S+\s+{br}\b"
+        if safe_pattern(pat):
+            return pat, {"tool": "Bash"}
+
+    return None
+
+
+def _extract_safeguarded_call(note: dict) -> tuple[str, dict] | None:
+    """Synthesize a guard with an automatic ``unless`` / ``unless_line`` safeguard."""
+    title = note.get("title", "") or ""
+    desc = note.get("desc", "") or ""
+    prev = note.get("prevention", "") or ""
+    text = f"{title}\n{desc}"
+    path_glob = _infer_path_glob(note)
+
+    # 1. Paired uppercase env/config invariants: `ENV_A without ENV_B`.
+    mo = _ENV_PAIR_RE.search(text)
+    if mo:
+        env_a, env_b = mo.group(1), mo.group(2)
+        if env_a != env_b:
+            alt_helpers = re.findall(r"\b([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*\(\s*\)", prev)
+            unless_parts = [re.escape(env_b)] + [re.escape(h) for h in alt_helpers[:2]]
+            pat = rf"\b{re.escape(env_a)}\b"
+            if safe_pattern(pat):
+                opts = {"unless": rf"\b(?:{'|'.join(unless_parts)})\b"}
+                if path_glob:
+                    opts["path_glob"] = path_glob
+                return pat, opts
+
+    # 2. Resource call requiring `finally:` block.
+    mo = _SAFEGUARD_FINALLY_RE.search(text)
+    if mo:
+        fn = mo.group(1)
+        if not _is_bare_filename(fn):
+            pat = rf"\b{re.escape(fn)}\s*\("
+            if safe_pattern(pat):
+                opts = {"unless": r"\bfinally\s*:"}
+                if path_glob:
+                    opts["path_glob"] = path_glob
+                return pat, opts
+
+    # 3. Context-scoped `hook` hot-path call warnings (e.g. `time.sleep`, `print`).
+    if path_glob == "*hook*.py":
+        for mo in _CALL_MENTION_RE.finditer(f"{title} {desc}"):
+            fn = mo.group(1)
+            if fn.lower() in _CLI_SKIP_VERBS and fn.lower() != "print":
+                continue
+            if _is_bare_filename(fn):
+                continue
+            if fn == "print" and re.search(r"\bstdout\b|\bjson\b", text, re.IGNORECASE):
+                pat = r"\bprint\s*\("
+                if safe_pattern(pat):
+                    return pat, {
+                        "path_glob": path_glob,
+                        "unless_line": r"(?:\bjson\.dumps\s*\(|\bfile\s*=\s*sys\.stderr\b)",
+                    }
+            if "." in fn:
+                pat = rf"\b{re.escape(fn)}\s*\("
+                if safe_pattern(pat):
+                    return pat, {"path_glob": path_glob}
+
+    return None
+
+
+def _deterministic_spec(note: dict) -> tuple[str, dict] | None:
+    """Return ``(pattern, opts)`` from rules, general synthesizers, or code-token fallback."""
     rule = _antipattern_for(note)
     if rule:
-        return rule
+        sc = _ANTIPATTERN_SCOPE.get(rule) or {}
+        return rule, {
+            "path_glob": sc.get("path_glob"),
+            "tool": sc.get("tool"),
+            "when": _ANTIPATTERN_WHEN.get(rule),
+            "unless": _ANTIPATTERN_UNLESS.get(rule),
+            "unless_line": _ANTIPATTERN_UNLESS_LINE.get(rule),
+        }
+    syn = _extract_safeguarded_call(note)
+    if syn:
+        return syn
+    cli_syn = _extract_cli_prohibition(note)
+    if cli_syn:
+        return cli_syn
+    pat = _deterministic_token_pattern(note)
+    if pat:
+        return pat, {"path_glob": _infer_path_glob(note)}
+    return None
+
+
+def _deterministic_token_pattern(note: dict) -> str | None:
+    """Fallback: lift the most distinctive code-like token from the mistake."""
     for fname in ("desc", "title", "prevention"):
         text = note.get(fname, "") or ""
         is_prev = fname == "prevention"
@@ -892,6 +1275,12 @@ def _deterministic_pattern(note: dict) -> str | None:
             if safe_pattern(pat):
                 return pat
     return None
+
+
+def _deterministic_pattern(note: dict) -> str | None:
+    """A no-LLM fallback returning just the pattern string (kept for callers/tests)."""
+    spec = _deterministic_spec(note)
+    return spec[0] if spec else None
 
 
 _GEN_PROMPT = """You convert a past coding MISTAKE into a guard that fires when an agent is about to repeat it. Output ONLY JSON: {{"pattern": "<a SHORT safe Python regex matching the about-to-be-written code/command that would repeat the mistake>", "message": "<one sentence: the risk + what to do instead>"}}. The regex must be specific (avoid matching unrelated code), under 120 chars, with NO nested quantifiers. If you cannot make a precise pattern, output {{"pattern": "", "message": ""}}.
@@ -919,14 +1308,16 @@ def propose_from_mistake(note: dict, *, use_llm: bool = True) -> dict | None:
         if pat and msg and safe_pattern(pat):
             return make_guard(pat, msg, project=project, born_from=[note.get("stem", "")])
     # deterministic fallback
-    pat = _deterministic_pattern(note)
-    if pat:
+    spec = _deterministic_spec(note)
+    if spec:
+        pat, opts = spec
         msg = (note.get("prevention") or note.get("title") or "past mistake")[:200]
         return make_guard(pat, f"past mistake: {msg}", project=project,
+                          path_glob=opts.get("path_glob"), tool=opts.get("tool"),
                           born_from=[note.get("stem", "")],
-                          when=_ANTIPATTERN_WHEN.get(pat),
-                          unless=_ANTIPATTERN_UNLESS.get(pat),
-                          unless_line=_ANTIPATTERN_UNLESS_LINE.get(pat))
+                          when=opts.get("when"),
+                          unless=opts.get("unless"),
+                          unless_line=opts.get("unless_line"))
     return None
 
 
@@ -1068,7 +1459,8 @@ def main():
     if cmd == "check":
         text = argv[1] if len(argv) > 1 and not argv[1].startswith("--") else ""
         project = m.argval(argv, "project")
-        hits = check(text, project=project, path=m.argval(argv, "path"))
+        hits = check(text, project=project, path=m.argval(argv, "path"),
+                     tool=m.argval(argv, "tool"))
         _print_hits(hits, why="--why" in argv, text=text, project=project,
                     deep="--deep" in argv, as_json="--json" in argv)
     elif cmd == "list":
@@ -1088,7 +1480,7 @@ def main():
                 earned += f" override={o['point']}" if o["point"] is not None else " override=-"
                 earned += (f" sessions={s['distinct_sessions']['support']}+"
                            f"/{s['distinct_sessions']['against']}-")
-            print(f"  ({g['id']}) [{g['status']:8}] fired={g['fired']}{earned}"
+            print(f"  ({g['id']}) [{g['status']:14}] fired={g['fired']}{earned}"
                   f"  {g['message'][:60]}")
     elif cmd == "feedback":
         gid = argv[1] if len(argv) > 1 else ""
