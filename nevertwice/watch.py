@@ -260,27 +260,20 @@ def poll_cycle(targets: list[Target]) -> int:
     # Read-only over the agents' log dirs, and on a large one the slowest thing in the cycle
     # that is not an extraction. It has no business inside the store's lock.
     work: list[tuple[Target, list]] = []
-    oc_work: list[tuple[Target, list[dict]]] = []
+    oc_targets: list[Target] = []
     now = time.time()
     for t in targets:
         if not t.dir.is_dir():
             continue
         if t.agent == "opencode":
-            try:
-                from . import _agent_discovery as _ad
-            except ImportError:
-                import _agent_discovery as _ad  # type: ignore[no-redef]
-            cutoff = (now - SETTLE_S) if SETTLE_S else None
-            sessions = _ad.read_opencode_sessions(t.dir, max_time_s=cutoff)
-            if sessions:
-                oc_work.append((t, sessions))
+            oc_targets.append(t)
             continue
         files = ig.collect_transcripts(t.dir, t.globs, t.recursive)
         if SETTLE_S:                           # skip files still being written (see SETTLE_S)
             files = [f for f in files if _mtime_ok(f, now)]
         if files:
             work.append((t, files))
-    if not work and not oc_work:
+    if not work and not oc_targets:
         return 0
     if not m.acquire_lock(timeout_s=30):       # short: never starve the Claude Code hook
         return 0
@@ -307,48 +300,72 @@ def poll_cycle(targets: list[Target]) -> int:
                 total_new += new
                 print(f"[watch] {t.agent}: {new} new, {stored} produced memory"
                       + (f", {errors} errors" if errors else "") + f" ({t.dir})", flush=True)
-        for t, sessions in oc_work:
-            budget = MAX_PER_CYCLE - total_new
-            if budget <= 0 or time.monotonic() >= deadline:
-                break
-            oc_new = oc_stored = 0
-            for sess in sessions:
-                if oc_new >= budget or time.monotonic() >= deadline:
+        if oc_targets:
+            from datetime import datetime, timezone
+            try:
+                from . import _agent_discovery as _ad
+            except ImportError:
+                import _agent_discovery as _ad  # type: ignore[no-redef]
+            cutoff = (now - SETTLE_S) if SETTLE_S else None
+            skip_keys = {k for k, v in db.items() if isinstance(v, dict)}
+            for t in oc_targets:
+                budget = MAX_PER_CYCLE - total_new
+                if budget <= 0 or time.monotonic() >= deadline:
                     break
-                sid = sess["session_id"]
-                stamp = int(sess.get("time_updated_s") or 0)
-                key = f"opencode-{sid}-{stamp}"
-                if key in db:
-                    continue
-                lines = [
-                    f"{msg['role']}: {msg['text']}"
-                    for msg in (sess.get("messages") or [])
-                    if msg.get("text")
-                ]
-                if not lines:
-                    db[key] = True
-                    db_dirty = True
-                    continue
-                transcript = "\n\n".join(lines)
-                stored = m.process_session(
-                    key,
-                    str(sess.get("directory") or t.dir),
-                    str(sess.get("source_path") or (t.dir / "opencode.db")),
-                    "watch",
-                    db,
-                    agent="opencode",
-                    transcript_text=transcript,
-                    project_override=t.project or "opencode",
-                )
-                db[key] = True
-                db_dirty = True
-                oc_new += 1
-                if stored:
-                    oc_stored += 1
-            if oc_new:
-                total_new += oc_new
-                print(f"[watch] opencode: {oc_new} new, {oc_stored} produced memory ({t.dir})", flush=True)
-        if db_dirty and hasattr(m, "save_processed"):
+                sessions = _ad.read_opencode_sessions(t.dir, max_time_s=cutoff, skip_keys=skip_keys)
+                oc_new = oc_stored = oc_errors = 0
+                for sess in sessions:
+                    if oc_new >= budget or time.monotonic() >= deadline:
+                        break
+                    if not sess.get("messages_ok", True):
+                        continue
+                    sid = sess["session_id"]
+                    updated_s = float(sess.get("time_updated_s") or 0.0)
+                    stamp = round(updated_s, 3)
+                    key = f"opencode-{sid}-{stamp}"
+                    if isinstance(db.get(key), dict):
+                        continue
+                    lines = []
+                    for msg in (sess.get("messages") or []):
+                        txt = msg.get("text") or ""
+                        if not txt:
+                            continue
+                        if msg.get("role") == "user" and not _ad.is_meaningful_prompt(txt):
+                            continue
+                        lines.append(f"{msg['role']}: {txt}")
+                    if not lines:
+                        db[key] = {"processed_at": datetime.now().isoformat(timespec="seconds"), "empty": True}
+                        db_dirty = True
+                        continue
+                    transcript = "\n\n".join(lines)
+                    ts_iso = (datetime.fromtimestamp(updated_s, tz=timezone.utc).isoformat()
+                              if updated_s > 0 else None)
+                    try:
+                        stored = m.process_session(
+                            key,
+                            str(sess.get("directory") or t.dir),
+                            str(sess.get("source_path") or (t.dir / "opencode.db")),
+                            "watch",
+                            db,
+                            agent="opencode",
+                            transcript_text=transcript,
+                            project_override=t.project or "opencode",
+                            timestamp=ts_iso,
+                        )
+                    except Exception as exc:
+                        print(f"[watch] opencode error on {sid}: {type(exc).__name__}: {exc}",
+                              file=sys.stderr, flush=True)
+                        oc_errors += 1
+                        continue
+                    if isinstance(db.get(key), dict):
+                        oc_new += 1
+                        if stored:
+                            oc_stored += 1
+                if oc_new or oc_errors:
+                    total_new += oc_new
+                    print(f"[watch] opencode: {oc_new} new, {oc_stored} produced memory"
+                          + (f", {oc_errors} errors" if oc_errors else "") + f" ({t.dir})", flush=True)
+        if db_dirty:
             m.save_processed(db)
         if total_new:                          # only touch the index/git when work happened
             m.rebuild_index()

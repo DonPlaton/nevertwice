@@ -326,15 +326,35 @@ def live_two_arm_ab(sample_n=15, k=3):
 
 def _flag_n(name, default):
     flag = name if name.startswith("--") else f"--{name}"
-    for a in sys.argv:
+    args = sys.argv[1:]
+    val = None
+    i = 0
+    while i < len(args):
+        a = args[i]
         if a == flag:
-            return default
-        if a.startswith(f"{flag}="):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                raw = args[i + 1]
+                try:
+                    parsed = int(raw)
+                except ValueError:
+                    raise SystemExit(f"{flag} expects a positive integer, got {raw!r}")
+                if parsed <= 0:
+                    raise SystemExit(f"{flag} expects a positive integer, got {parsed}")
+                val = parsed
+                i += 2
+                continue
+            val = default
+        elif a.startswith(f"{flag}="):
+            raw = a.split("=", 1)[1]
             try:
-                return int(a.split("=", 1)[1])
+                parsed = int(raw)
             except ValueError:
-                return default
-    return None
+                raise SystemExit(f"{flag} expects a positive integer, got {raw!r}")
+            if parsed <= 0:
+                raise SystemExit(f"{flag} expects a positive integer, got {parsed}")
+            val = parsed
+        i += 1
+    return val
 
 
 def main():

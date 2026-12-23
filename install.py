@@ -423,7 +423,10 @@ def configure_profile() -> str | None:
     if DRY:
         print(f"[profile] would set NEVERTWICE_PROFILE={value} in {envf}")
         return value
-    envf.write_text("\n".join(kept + [f"NEVERTWICE_PROFILE={value}"]) + "\n", encoding="utf-8")
+    envf.parent.mkdir(parents=True, exist_ok=True)
+    tmp_env = envf.with_name(f"{envf.name}.tmp-{os.getpid()}")
+    tmp_env.write_text("\n".join(kept + [f"NEVERTWICE_PROFILE={value}"]) + "\n", encoding="utf-8")
+    os.replace(tmp_env, envf)
     print(f"[profile] NEVERTWICE_PROFILE={value} → {envf.name}")
     return value
 

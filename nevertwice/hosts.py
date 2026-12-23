@@ -760,15 +760,19 @@ class OpenCodeAdapter(HostAdapter):
                 out.append(event("AssistantMessage", session_id=session, cwd=cwd, prompt=body))
         return out
 
-    def read(self, cursor: dict | None = None, *, limit: int = 50) -> tuple[list[dict], dict]:
+    def read(self, cursor: dict | None = None, *, limit: int = 50) -> dict:
         prev = dict(cursor or {})
         nxt = dict(prev)
         events: list[dict] = []
+        read_sessions = 0
         emitted_sessions = 0
         for sess in self._raw_sessions():
             if emitted_sessions >= limit:
                 break
             sid = sess["session_id"]
+            if not sess.get("messages_ok", True):
+                continue
+            read_sessions += 1
             stamp = round(float(sess.get("time_updated_s") or 0.0), 3)
             marker = f"{stamp}:{len(sess.get('messages') or [])}"
             if prev.get(sid) == marker:
@@ -786,7 +790,7 @@ class OpenCodeAdapter(HostAdapter):
                 events.extend(evs)
                 emitted_sessions += 1
             nxt[sid] = marker
-        return events, nxt
+        return {"events": events, "cursor": nxt, "read": read_sessions, "new": emitted_sessions}
 
     def install_status(self) -> dict:
         found = self.sessions()

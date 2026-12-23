@@ -431,11 +431,8 @@ def hook_python(executable: str, clone_root, *, base_executable: str | None = No
     exe_in_real_dir = _leaf_preserving_real(abs_exe)
     inside = _under_clone(exe_in_real_dir) or _under_clone(real_exe)
     if not inside:
-        try:
-            from . import _agent_discovery as _ad
-        except ImportError:
-            import _agent_discovery as _ad  # type: ignore[no-redef]
-        if _ad.is_windows_store_python_stub(executable):
+        _norm_exe = str(executable).replace("/", "\\").lower()
+        if "\\microsoft\\windowsapps\\" in _norm_exe and _norm_exe.endswith(("python.exe", "python3.exe")):
             return executable, (
                 f"{executable} is the Microsoft Store WindowsApps alias stub; "
                 "install Python 3.10+ from python.org or winget and re-run install.py."

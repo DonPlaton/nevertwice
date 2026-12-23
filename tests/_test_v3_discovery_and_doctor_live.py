@@ -156,6 +156,8 @@ class V3DiscoveryAndDoctorLiveTests(unittest.TestCase):
         self.assertTrue(ad.is_windows_store_python_stub(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe"))
         self.assertFalse(ad.is_windows_store_python_stub(sys.executable))
         self.assertEqual(ad.resolve_windows_cmd_binary('bad"name%foo'), ())
+        # F5 regression: cmd.exe metacharacters in extra_args must be rejected.
+        self.assertEqual(ad.resolve_windows_cmd_binary("opencode", extra_args=("--version & echo PWN",)), ())
 
         with patch.object(ad.shutil, "which", return_value=r"C:\Windows\System32\bash.exe"), \
              patch.object(ad.sys, "platform", "win32"):
@@ -196,15 +198,17 @@ class V3DiscoveryAndDoctorLiveTests(unittest.TestCase):
         with walled_in_process(self.tmp):
             with patch.dict(os.environ, {"NEVERTWICE_OPENCODE_HOME": str(oc_root)}, clear=False):
                 self.assertEqual(adapter.roots(), [oc_root])
-                events, cur = adapter.read()
+                res = adapter.read()
+                self.assertIsInstance(res, dict)
+                events, cur = res["events"], res["cursor"]
                 prompts = [e["prompt"] for e in events if e["hook_event_name"] == "UserPromptSubmit"]
                 self.assertIn("Explain lock timeout", prompts)
                 self.assertIn("Legacy user prompt", prompts)
                 self.assertNotIn("hidden synth", " ".join(e.get("prompt", "") for e in events))
                 self.assertNotIn("hidden ign", " ".join(e.get("prompt", "") for e in events))
                 # Second read with same cursor yields zero new events.
-                events2, _cur2 = adapter.read(cur)
-                self.assertEqual(events2, [])
+                res2 = adapter.read(cur)
+                self.assertEqual(res2["events"], [])
 
     def test_ingest_strips_meta_noise_and_tail_scans_oversized_jsonl(self):
         lines = [
@@ -220,19 +224,33 @@ class V3DiscoveryAndDoctorLiveTests(unittest.TestCase):
         self.assertIn("Real fix answer", flat)
 
         # Oversized unwatermarked JSONL (> cap) should be tail-scanned, not dropped forever.
+        # F8 regression: tail_text preserves trailing newline so final complete line survives.
+        from nevertwice import _agent_discovery as ad
         big = self.tmp / "oversized_session.jsonl"
         pad = (json.dumps({"role": "assistant", "content": "a" * 300}) + "\n").encode("utf-8")
         tail_msg = (json.dumps({"role": "user", "content": "TAIL_MARKER_V3"}) + "\n").encode("utf-8")
         with big.open("wb") as fh:
             fh.write(pad * 20)
             fh.write(tail_msg)
+        self.assertTrue(ad.tail_text(big, window=2048).endswith("\n"))
         captured = []
         db = {}
+        wm_before = ingest.load_watermarks()
+        def _fake_ps(sid, *_a, **kw):
+            captured.append(kw.get("transcript_text", ""))
+            db[sid] = {"processed_at": "2026-12-23T00:00:00"}
+            return True
         with patch.object(ingest, "MAX_SWEEP_BYTES", 2048), \
-             patch.object(m, "process_session", side_effect=lambda *a, **kw: (captured.append(kw.get("transcript_text", "")), True)[1]):
+             patch.object(m, "process_session", side_effect=_fake_ps):
             new_n, _sk, _st, errs = ingest.ingest_files([big], "demo", "codex", db, trigger="watch", settle_s=0)
+            # F2 regression: 2nd sweep on unchanged oversized file must NOT write corrupt watermark.
+            new_n2, sk2, _st2, errs2 = ingest.ingest_files([big], "demo", "codex", db, trigger="watch", settle_s=0)
         self.assertEqual(errs, 0)
         self.assertEqual(new_n, 1)
+        self.assertEqual(errs2, 0)
+        self.assertEqual(new_n2, 0)
+        self.assertEqual(sk2, 1)
+        self.assertEqual(ingest.load_watermarks(), wm_before)
         self.assertTrue(any("TAIL_MARKER_V3" in str(c) for c in captured), f"tail marker missing: {captured!r}")
 
     def test_watch_polls_settled_opencode_sessions_by_db_timestamp(self):
@@ -242,47 +260,69 @@ class V3DiscoveryAndDoctorLiveTests(unittest.TestCase):
         _make_opencode_db(db_path, "ses_old1", now_ms - 600_000, "Old settled prompt", "Old settled fix")
         _make_opencode_db(db_path, "ses_live1", now_ms - 5_000, "Too fresh prompt", "Too fresh fix")
         seen_ids = []
+        shared_db: dict = {}
+        def _fake_oc_ps(sid, *_a, **_kw):
+            seen_ids.append(sid)
+            shared_db[sid] = {"processed_at": "2026-12-23T00:00:00"}
+            return True
         with walled_in_process(self.tmp):
             with patch.dict(os.environ, {"NEVERTWICE_OPENCODE_HOME": str(oc_root)}, clear=False), \
                  patch.object(m, "capture_backend_available", return_value=True), \
                  patch.object(m, "acquire_lock", return_value=True), \
                  patch.object(m, "release_lock"), \
-                 patch.object(m, "load_processed", return_value={}), \
+                 patch.object(m, "load_processed", return_value=shared_db), \
                  patch.object(m, "save_processed"), \
                  patch.object(m, "rebuild_index"), \
                  patch.object(m, "archive_old_sessions"), \
                  patch.object(m, "archive_old_typed"), \
-                 patch.object(m, "prune_processed_db"), \
                  patch.object(m, "git_autocommit"), \
-                 patch.object(m, "process_session", side_effect=lambda *a, **kw: (seen_ids.append(kw.get("session_id") or (a[0] if a else "")), True)[1]):
+                 patch.object(m, "process_session", side_effect=_fake_oc_ps):
+                # F1 regression: real prune_processed_db must NOT drop OpenCode entries across cycles.
                 watch.poll_cycle(watch.known_targets())
-        joined = " ".join(str(x) for x in seen_ids)
-        self.assertIn("ses_old1", joined)
-        self.assertNotIn("ses_live1", joined)
+                watch.poll_cycle(watch.known_targets())
+        self.assertEqual(len([x for x in seen_ids if "ses_old1" in x]), 1, f"re-mined or missed: {seen_ids}")
+        self.assertFalse(any("ses_live1" in x for x in seen_ids), f"mined unsettled session: {seen_ids}")
+        self.assertTrue(all(isinstance(v, dict) for v in shared_db.values()))
 
     def test_doctor_live_preserves_default_schema_and_adds_live_checks(self):
+        import urllib.request
         vault = self.tmp / "vault"
         vault.mkdir(parents=True)
-        default_rep = doctor.run(vault=vault, settings=self.tmp / "missing_settings.json", probe=False)
-        self.assertEqual(set(default_rep.keys()), {"schema_version", "vault", "probed", "checks", "summary"})
-        self.assertEqual(len(default_rep["checks"]), 14)
+        # F10 fix: mock urlopen + walled_in_process so zero live HTTP calls happen.
+        with walled_in_process(self.tmp), \
+             patch.object(urllib.request, "urlopen", side_effect=OSError("offline")), \
+             patch.dict(os.environ, {"OLLAMA_HOST": "http://127.0.0.1:1"}, clear=False):
+            default_rep = doctor.run(vault=vault, settings=self.tmp / "missing_settings.json", probe=False)
+            self.assertEqual(set(default_rep.keys()), {"schema_version", "vault", "probed", "checks", "summary"})
+            self.assertEqual(len(default_rep["checks"]), 14)
 
-        live_rep = doctor.run(vault=vault, settings=self.tmp / "missing_settings.json", live=True)
-        self.assertEqual(set(live_rep.keys()), {"schema_version", "vault", "probed", "checks", "summary"})
-        self.assertTrue(live_rep["probed"])
-        ids = {c["id"] for c in live_rep["checks"]}
-        for required in ("python_runtime", "bash_path", "ntfs_acl", "local_models"):
-            self.assertIn(required, ids)
-        for c in live_rep["checks"]:
-            if c["status"] in (doctor.WARN, doctor.FAIL):
-                self.assertTrue(c.get("repair"), f"missing repair for {c['id']}")
+            live_rep = doctor.run(vault=vault, settings=self.tmp / "missing_settings.json", live=True)
+            self.assertEqual(set(live_rep.keys()), {"schema_version", "vault", "probed", "checks", "summary"})
+            self.assertTrue(live_rep["probed"])
+            ids = {c["id"] for c in live_rep["checks"]}
+            for required in ("python_runtime", "bash_path", "ntfs_acl", "local_models"):
+                self.assertIn(required, ids)
+            for c in live_rep["checks"]:
+                if c["status"] in (doctor.WARN, doctor.FAIL):
+                    self.assertTrue(c.get("repair"), f"missing repair for {c['id']}")
 
-        # Default settings=None must honor NEVERTWICE_CLAUDE_SETTINGS (not hardcoded ~/.claude).
-        custom_settings = self.tmp / "custom_claude" / "settings.json"
-        with patch.dict(os.environ, {"NEVERTWICE_CLAUDE_SETTINGS": str(custom_settings)}, clear=False):
-            walled_rep = doctor.run(vault=vault, live=True)
-        hook_chk = next(c for c in walled_rep["checks"] if c["id"] == "hook_registration")
-        self.assertIn(str(custom_settings), hook_chk["detail"])
+            # F6 regression: CEREBRAS_API_KEY makes local_models OK; non-http(s) OLLAMA_HOST warns safely.
+            with patch.dict(os.environ, {"CEREBRAS_API_KEY": "test-key"}, clear=False):
+                cb_rep = doctor.run(vault=vault, settings=self.tmp / "missing_settings.json", live=True)
+            cb_lm = next(c for c in cb_rep["checks"] if c["id"] == "local_models")
+            self.assertEqual(cb_lm["status"], doctor.OK)
+            with patch.dict(os.environ, {"OLLAMA_HOST": "ftp://evil.example:21"}, clear=False):
+                bad_rep = doctor.run(vault=vault, settings=self.tmp / "missing_settings.json", live=True)
+            bad_lm = next(c for c in bad_rep["checks"] if c["id"] == "local_models")
+            self.assertEqual(bad_lm["status"], doctor.WARN)
+            self.assertIn("non-http(s)", bad_lm["detail"])
+
+            # Default settings=None must honor NEVERTWICE_CLAUDE_SETTINGS (not hardcoded ~/.claude).
+            custom_settings = self.tmp / "custom_claude" / "settings.json"
+            with patch.dict(os.environ, {"NEVERTWICE_CLAUDE_SETTINGS": str(custom_settings)}, clear=False):
+                walled_rep = doctor.run(vault=vault, live=True)
+            hook_chk = next(c for c in walled_rep["checks"] if c["id"] == "hook_registration")
+            self.assertIn(str(custom_settings), hook_chk["detail"])
 
     def test_install_profile_respects_nevertwice_env_file(self):
         env_file = self.tmp / "isolated.env"

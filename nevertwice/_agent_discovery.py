@@ -48,7 +48,7 @@ _INJECTED_PROMPT = (
 
 _AGENTS_MD_PREFIX = "# agents.md instructions"
 _OPENCODE_SID_RE = re.compile(r"\Ases_[A-Za-z0-9]+\Z")
-_CMD_META = set('"%\r\n')
+_CMD_META = set('"%&|<>^!;\r\n')
 
 
 def is_meaningful_prompt(prompt: object) -> bool:
@@ -106,27 +106,47 @@ def tail_lines(path: Path, *, window: int = TAIL_BYTES,
 
 def tail_text(path: Path, *, window: int = TAIL_BYTES,
               containing: Iterable[bytes] = ()) -> str:
-    """Decode `tail_lines` into UTF-8 text (errors replaced)."""
-    return "\n".join(ln.decode("utf-8", errors="replace")
-                     for ln in tail_lines(path, window=window, containing=containing))
+    """Decode `tail_lines` into UTF-8 text (errors replaced), preserving trailing newline."""
+    lines = list(tail_lines(path, window=window, containing=containing))
+    if not lines:
+        return ""
+    text = "\n".join(ln.decode("utf-8", errors="replace") for ln in lines)
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() > 0:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) == b"\n":
+                    text += "\n"
+    except OSError:
+        pass
+    return text
 
 
-def query_sqlite_ro(path: Path, sql: str, params: tuple = (),
-                    *, timeout: float = 0.2) -> list[dict]:
-    """Read a SQLite DB strictly read-only without creating, migrating, or mutating it."""
+def query_sqlite_ro_checked(path: Path, sql: str, params: tuple = (),
+                            *, timeout: float = 1.0) -> tuple[list[dict], bool]:
+    """Read a SQLite DB strictly read-only, returning `(rows, ok)` so callers distinguish
+    an empty result set from a transient lock / SQL error."""
     try:
         if not path.is_file():
-            return []
+            return [], False
         uri = path.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=timeout)
         try:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
-            return [dict(row) for row in con.execute(sql, params)]
+            return [dict(row) for row in con.execute(sql, params)], True
         finally:
             con.close()
     except (OSError, sqlite3.Error, ValueError):
-        return []
+        return [], False
+
+
+def query_sqlite_ro(path: Path, sql: str, params: tuple = (),
+                    *, timeout: float = 1.0) -> list[dict]:
+    """Read a SQLite DB strictly read-only without creating, migrating, or mutating it."""
+    rows, _ok = query_sqlite_ro_checked(path, sql, params, timeout=timeout)
+    return rows
 
 
 def epoch_seconds(value: object) -> float | None:
@@ -180,27 +200,10 @@ def _part_text(part: dict) -> str:
     return ""
 
 
-def read_opencode_sessions(root: Path, *, max_time_s: float | None = None) -> list[dict]:
-    """Read OpenCode sessions from read-only `opencode.db` with legacy JSON fallback.
-
-    Each returned dict carries `session_id`, `project_id`, `directory`, `title`,
-    `time_updated_s`, `source_path`, and `messages` (`[{role, text}]`).
-    """
-    out: list[dict] = []
-    seen: set[str] = set()
-    db_path = root / "opencode.db"
-    if db_path.is_file():
-        rows = query_sqlite_ro(db_path, "SELECT * FROM session ORDER BY time_updated DESC, id")
-        for row in rows:
-            sid = row.get("id")
-            if not valid_opencode_session_id(sid):
-                continue
-            updated_s = epoch_seconds(row.get("time_updated")) or epoch_seconds(row.get("time_created"))
-            if max_time_s is not None and (updated_s is None or updated_s > max_time_s):
-                continue
-            seen.add(sid)
-            part_rows = query_sqlite_ro(
-                db_path,
+def _fetch_opencode_messages(con: sqlite3.Connection, sid: str) -> tuple[list[dict], bool]:
+    try:
+        part_rows = [
+            dict(row) for row in con.execute(
                 "SELECT m.id AS message_id, json_extract(m.data, '$.role') AS role, p.data AS pdata "
                 "FROM message m JOIN part p ON p.message_id = m.id "
                 "WHERE m.session_id = ? AND json_valid(m.data) "
@@ -208,31 +211,75 @@ def read_opencode_sessions(root: Path, *, max_time_s: float | None = None) -> li
                 "ORDER BY m.time_created, m.id, p.time_created, p.id",
                 (sid,),
             )
-            grouped: dict[str, tuple[str, list[str]]] = {}
-            for pr in part_rows:
-                mid = str(pr.get("message_id") or "")
-                role = str(pr.get("role") or "")
-                txt = _part_text(_parse_json_obj(pr.get("pdata")))
-                if not txt:
+        ]
+    except sqlite3.Error:
+        return [], False
+    grouped: dict[str, tuple[str, list[str]]] = {}
+    for pr in part_rows:
+        mid = str(pr.get("message_id") or "")
+        role = str(pr.get("role") or "")
+        txt = _part_text(_parse_json_obj(pr.get("pdata")))
+        if not txt:
+            continue
+        if mid not in grouped:
+            grouped[mid] = (role, [txt])
+        else:
+            grouped[mid][1].append(txt)
+    return [
+        {"role": role, "text": "\n".join(parts)}
+        for role, parts in grouped.values()
+        if parts
+    ], True
+
+
+def read_opencode_sessions(root: Path, *, max_time_s: float | None = None,
+                           skip_keys: set[str] | None = None) -> list[dict]:
+    """Read OpenCode sessions from read-only `opencode.db` (single atomic connection)
+    with legacy JSON fallback. Skips sessions whose `opencode-<sid>-<stamp>` is in `skip_keys`
+    before reading messages/parts.
+
+    Each returned dict carries `session_id`, `project_id`, `directory`, `title`,
+    `time_updated_s`, `source_path`, `messages` (`[{role, text}]`), and `messages_ok`.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    skip = skip_keys or set()
+    db_path = root / "opencode.db"
+    if db_path.is_file():
+        con = None
+        try:
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=1.0)
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only = ON")
+            rows = [dict(r) for r in con.execute("SELECT * FROM session ORDER BY time_updated DESC, id")]
+            for row in rows:
+                sid = row.get("id")
+                if not valid_opencode_session_id(sid):
                     continue
-                if mid not in grouped:
-                    grouped[mid] = (role, [txt])
-                else:
-                    grouped[mid][1].append(txt)
-            messages = [
-                {"role": role, "text": "\n".join(parts)}
-                for role, parts in grouped.values()
-                if parts
-            ]
-            out.append({
-                "session_id": sid,
-                "project_id": str(row.get("project_id") or "opencode"),
-                "directory": str(row.get("directory") or ""),
-                "title": str(row.get("title") or ""),
-                "time_updated_s": updated_s or 0.0,
-                "source_path": db_path,
-                "messages": messages,
-            })
+                updated_s = epoch_seconds(row.get("time_updated")) or epoch_seconds(row.get("time_created"))
+                if max_time_s is not None and (updated_s is None or updated_s > max_time_s):
+                    continue
+                seen.add(sid)
+                stamp = round(float(updated_s or 0.0), 3)
+                if f"opencode-{sid}-{stamp}" in skip:
+                    continue
+                messages, msg_ok = _fetch_opencode_messages(con, sid)
+                out.append({
+                    "session_id": sid,
+                    "project_id": str(row.get("project_id") or "opencode"),
+                    "directory": str(row.get("directory") or ""),
+                    "title": str(row.get("title") or ""),
+                    "time_updated_s": updated_s or 0.0,
+                    "source_path": db_path,
+                    "messages": messages,
+                    "messages_ok": msg_ok,
+                })
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+        finally:
+            if con is not None:
+                con.close()
 
     sess_dir = root / "storage" / "session"
     if sess_dir.is_dir():
@@ -254,6 +301,9 @@ def read_opencode_sessions(root: Path, *, max_time_s: float | None = None) -> li
             if max_time_s is not None and updated_s > max_time_s:
                 continue
             seen.add(sid)
+            stamp = round(float(updated_s or 0.0), 3)
+            if f"opencode-{sid}-{stamp}" in skip:
+                continue
             messages = []
             msg_dir = root / "storage" / "message" / sid
             if msg_dir.is_dir():
@@ -286,6 +336,7 @@ def read_opencode_sessions(root: Path, *, max_time_s: float | None = None) -> li
                 "time_updated_s": updated_s,
                 "source_path": sp,
                 "messages": messages,
+                "messages_ok": True,
             })
     return out
 
@@ -418,41 +469,58 @@ def build_live_doctor_checks(store: Path, cfg: object) -> list[dict]:
     b_st, b_dt, b_rp = check_git_bash_vs_wsl()
     acl_st, acl_dt, acl_rp = check_ntfs_acl_writable(store)
 
-    has_cloud = any(os.environ.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY"))
-    host = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
-    if not host.startswith(("http://", "https://")):
-        host = "http://" + host
-    want_embed = getattr(cfg, "EMBED_MODEL", "") or "bge-m3"
-    want_llm = getattr(cfg, "OLLAMA_MODEL", "") or ""
-    try:
-        with urllib.request.urlopen(f"{host}/api/tags", timeout=1.5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
-        if has_cloud:
-            lm = _entry("local_models", "local model availability", "ok",
-                        "cloud backend key configured; local Ollama not running (optional)")
-        else:
-            lm = _entry(
-                "local_models", "local model availability", "warn",
-                f"Ollama unreachable at {host}; running in zero-model pure-lexical mode",
-                "Start Ollama and pull bge-m3 for semantic recall (lexical mode needs no model)",
-            )
+    has_cloud = bool(
+        (os.environ.get("CEREBRAS_API_KEY") or "").strip()
+        or (os.environ.get("GROQ_API_KEY") or "").strip()
+        or (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+        or (os.environ.get("GEMINI_API_KEY") or "").strip()
+    )
+    raw_host = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
+    low_host = raw_host.lower()
+    if low_host.startswith(("http://", "https://")):
+        tags_url = f"{raw_host}/api/tags"
+    elif "://" in raw_host:
+        tags_url = ""
     else:
-        names = {str(m.get("name") or "") for m in (data.get("models") or []) if isinstance(m, dict)}
-        def _has(model: str) -> bool:
-            if not model:
-                return True
-            return any(n == model or n.split(":", 1)[0] == model.split(":", 1)[0] for n in names)
-        missing = [m for m in (want_embed, want_llm) if m and not _has(m)]
-        if missing:
-            lm = _entry(
-                "local_models", "local model availability", "warn",
-                f"Ollama is up at {host} but missing configured model(s): {', '.join(missing)}",
-                "ollama pull " + " && ollama pull ".join(missing),
-            )
+        tags_url = f"http://{raw_host}/api/tags"
+    want_embed = (os.environ.get("NEVERTWICE_EMBED_MODEL") or getattr(cfg, "EMBED_MODEL", "") or "bge-m3").strip()
+    want_llm = (os.environ.get("NEVERTWICE_MODEL") or getattr(cfg, "OLLAMA_MODEL", "") or "").strip()
+    if not tags_url:
+        lm = _entry(
+            "local_models", "local model availability", "warn",
+            f"refusing non-http(s) OLLAMA_HOST override ({raw_host[:24]})",
+            "Set OLLAMA_HOST to an http:// or https:// URL (or unset it for 127.0.0.1:11434)",
+        )
+    else:
+        try:
+            with urllib.request.urlopen(tags_url, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            if has_cloud:
+                lm = _entry("local_models", "local model availability", "ok",
+                            "cloud backend key configured; local Ollama not running (optional)")
+            else:
+                lm = _entry(
+                    "local_models", "local model availability", "warn",
+                    f"Ollama unreachable at {tags_url}; running in zero-model pure-lexical mode",
+                    "Start Ollama and pull bge-m3 for semantic recall (lexical mode needs no model)",
+                )
         else:
-            lm = _entry("local_models", "local model availability", "ok",
-                        f"Ollama models ready at {host} ({len(names)} installed)")
+            names = {str(m.get("name") or "") for m in (data.get("models") or []) if isinstance(m, dict)}
+            def _has(model: str) -> bool:
+                if not model:
+                    return True
+                return any(n == model or n.split(":", 1)[0] == model.split(":", 1)[0] for n in names)
+            missing = [m for m in (want_embed, want_llm) if m and not _has(m)]
+            if missing:
+                lm = _entry(
+                    "local_models", "local model availability", "warn",
+                    f"Ollama is up at {tags_url} but missing configured model(s): {', '.join(missing)}",
+                    "ollama pull " + " && ollama pull ".join(missing),
+                )
+            else:
+                lm = _entry("local_models", "local model availability", "ok",
+                            f"Ollama models ready at {tags_url} ({len(names)} installed)")
 
     return [
         _entry("python_runtime", "python runtime is real 3.10+ (not Store stub)", py_st, py_dt, py_rp),

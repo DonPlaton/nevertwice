@@ -475,7 +475,7 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
             skipped += 1
             # Migration + belt-and-braces: a previously-mined file without a (current)
             # watermark gets one now, so its NEXT growth delta-mines instead of re-mining.
-            if delta_capable and (not rec or rec.get("chars", 0) != total_chars):
+            if delta_capable and not oversized_tail and (not rec or rec.get("chars", 0) != total_chars):
                 _advance(hp, total_chars, _digest_with(head_h, tail), f, st_size)
             continue
         run_log: list[dict] = []
