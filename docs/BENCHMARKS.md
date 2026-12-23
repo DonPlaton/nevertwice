@@ -1,8 +1,11 @@
 # Benchmarks & real-task evaluation
 
-> **Current status (2026-10-30):** the repaired-engine comparison completed its
-> approved matrix. General superiority is **INCONCLUSIVE**.
-> Read the [current results and limits](remeasurement-2026-10-30/README.md) and
+> **Current status (2026-12):** the [held-out confirmatory evaluation](confirmatory-2026-12/README.md)
+> reported bounded conversational-QA gains over the matched synthetic `MEMORY.md` baseline at zero
+> LLM write calls (primary confirmatory arm with `xrerank` ON). **General superiority is not established:** Physics and coding pass rates remain
+> unresolved, single-task coding token usage is **inferior**, cross-encoder reranking is
+> inconclusive, and non-admitted external competitors are recorded as runtime or persistence blocks.
+> See also the [earlier 2026-10-30 matrix](remeasurement-2026-10-30/README.md) and
 > [repair/accounting history](REMEASUREMENT.md). The older tables below remain historical;
 > campaign v3 used development cases before the fixes and is not independent confirmation.
 

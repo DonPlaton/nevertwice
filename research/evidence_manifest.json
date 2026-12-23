@@ -960,6 +960,10 @@
   "docs/remeasurement-2026-10-30/README.md": {
    "governance": "exempt",
    "reason": "Dated closed Q11 historical study, with committed source-data.json, cluster-scores.json and posthoc-robustness.json in the same folder. The fixed 25/10/20 whole-unit scope and repaired pre-improvement source are explicit. These separately audited exports do not establish current-engine superiority or fresh confirmation; raw individual-answer evidence is not yet public. Live product headlines require governed claim entries."
+  },
+  "docs/confirmatory-2026-12/README.md": {
+   "governance": "exempt",
+   "reason": "Dated 2026-12 held-out confirmatory study (PREREG-M3 v3.1.1/v3.1.4/v3.1.5 at HEAD f844a31), backed by committed aggregate export docs/confirmatory-2026-12/summary.json. Reports bounded conversational-QA gains over the matched synthetic MEMORY.md baseline alongside negative coding-token findings, inconclusive reranker ablations, and non-admitted external competitors; raw per-item answers and receipts remain in the local unpublished audit archive. Live governed README/BENCHMARKS headlines remain in claims."
   }
  },
  "claims": [

@@ -101,7 +101,7 @@ After setting `NEVERTWICE_EMBED_QUANT`, rebuild the index once the same way.
 | `NEVERTWICE_AMBIGUITY_K` | `15` | Pool size used to judge query ambiguity. |
 | `NEVERTWICE_RERANK` | `0` | Cloud-judge rerank for on-demand search (opt-in). |
 | `NEVERTWICE_RERANK_POOL` | `15` | First-stage pool size fed to the reranker. |
-| `NEVERTWICE_XRERANK` | `auto` | Trained cross-encoder rerank. `auto` = on once the `[reranker]` deps are installed AND the model is in the local HF cache (one `=1` run downloads it); `1`/`0` forces it. |
+| `NEVERTWICE_XRERANK` | `auto` | Trained cross-encoder rerank. `auto` = on once the `[reranker]` deps are installed, a GPU-enabled torch build (`cuda` or `hip`) is present, AND the model is in the local HF cache (device visibility is checked lazily at load time; one `=1` run downloads it); `1`/`0` forces it. Note: the 2026-12 held-out `k=10` evaluation did not confirm a general advantage over disabling reranking; set `NEVERTWICE_XRERANK=0` unless opting in for tight budgets (OFF does not inherit ON-arm confirmatory claims; changing the code default is deferred to v3.2). |
 | `NEVERTWICE_XRERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | Cross-encoder model. |
 | `NEVERTWICE_XRERANK_MAXLEN` | `512` | Cross-encoder max sequence length. |
 
@@ -191,19 +191,22 @@ After setting `NEVERTWICE_EMBED_QUANT`, rebuild the index once the same way.
 | `NEVERTWICE_ENV_FILE` | n/a | Custom `.env` location (otherwise package/repo-root only). |
 | `NEVERTWICE_DOTENV` | unset | `explicit` reads only `NEVERTWICE_ENV_FILE` and none of the fixed `.env` / `.secrets.env` files beside the package or at the clone root. A sandbox (`sandbox_guard.isolate()`) sets it, so a test never picks up a model pin or a key kept in those fixed files. |
 
-## Memory domain (A6: personal/biographical memory)
+## Memory domain (A6: personal/biographical memory & offline episodic mode)
 
-Two modes. `code` is the coding-agent prompt every existing store was built with, unchanged.
+Three modes. `code` is the coding-agent prompt every existing store was built with, unchanged.
 `all` appends a compact rubric to the extraction prompt (personal, biographical, conversational
 and technical facts are all relevant, and belong in `decisions`/`patterns` with their speaker,
 exact numbers and dates), resolves relative dates against the session's own day, stamps every
 note with `[Date: YYYY-MM-DD]`, and indexes dated speaker turns as a second, model-free recall
-tier. Read-side additions: a superseded or absorbed note carries one `[Prior <date>: <value>]`
+tier. `episodic` is an explicit offline mode that indexes dated episodic Markdown with **zero LLM
+extraction calls** (bypasses `llm_available()` and `maintain_contexts()`), requires
+`NEVERTWICE_EPISODIC_INDEX` not set to `0` (defaults to `1`), and never synthesizes today's date as a historical anchor for undated
+imports. Read-side additions: a superseded or absorbed note carries one `[Prior <date>: <value>]`
 line, and `api.recall()` leaves `telemetry.json` alone in a store marked read-only.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `NEVERTWICE_EXTRACT_MODE` | `auto` | `code` / `all` / `auto`. `auto` reads the transcript: code markers (`def `, `import `, `.py`, `git `, a fenced block, the hook's `Working directory:` header) mean `code`. A transcript the hook reads from disk always carries that header, so a personal store must set `all` explicitly; ingested text (`api.capture_session`, `ingest.py`) is classified on its own body. |
+| `NEVERTWICE_EXTRACT_MODE` | `auto` | `code` / `all` / `auto` / `episodic`. `auto` reads the transcript: code markers (`def `, `import `, `.py`, `git `, a fenced block, the hook's `Working directory:` header) mean `code`. A transcript the hook reads from disk always carries that header, so a personal store must set `all` or `episodic` explicitly; ingested text (`api.capture_session`, `ingest.py`) is classified on its own body. `episodic` performs zero LLM calls and raises on contradictory `NEVERTWICE_EPISODIC_INDEX=0`. |
 | `NEVERTWICE_EPISODIC_INDEX` | `1` | In `all` mode, index the session's dated speaker turns as episodic entries beside the extracted notes (one `update_embeddings` batch, no model call). `0` disables the second tier. Assistant turns are never indexed as user facts. |
 | `NEVERTWICE_TELEMETRY_READONLY` | unset | `1` makes `api.recall()` a pure read: `telemetry.json` and `telemetry.json.bak` are not written. `0` overrides the `NEVERTWICE_SANDBOX` fallback below (a sandbox's store is disposable; `sandbox_guard.isolate()` sets it). |
 | `NEVERTWICE_SANDBOX` | unset | `1` marks a sandboxed/sealed store; with no explicit `NEVERTWICE_TELEMETRY_READONLY`, a read records nothing. `sandbox_guard.isolate()` sets it. |

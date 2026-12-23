@@ -111,8 +111,11 @@ worse than none: a promptable LLM reranker lowered top-1 precision against the p
 "stronger" local embedder beat bge-m3 at top-1, and abstractive consolidation - summarising many
 notes into one principle - dropped real recall, because a general principle embeds away from the
 specific question that needs it. The recurrence prior is a sound mechanism that stays dormant on a
-young single-user store, so it sits off the hot path. The one idea that earned its place was the
-trained cross-encoder, and we only learned which was which by measuring.
+young single-user store, so it sits off the hot path. Experimental direct retrieval planners
+(`plan_direct`) were also tested on the development split and pruned because they did not beat
+calibrated hybrid retrieval under equal character budgets. The trained cross-encoder remains
+opt-in for tight budgets: the 2026-12 held-out evaluation did not confirm a general `k=10` QA
+advantage over disabling it (see [confirmatory-2026-12/README.md](confirmatory-2026-12/README.md)).
 
 The numbers behind each of those, and the baseline any headline has to clear before it may be
 published, are in [BENCHMARKS.md](BENCHMARKS.md), [research/BASELINES.md](../research/BASELINES.md)

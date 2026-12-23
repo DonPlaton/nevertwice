@@ -10,7 +10,8 @@
 relevant lessons; guards check an edit against past mistakes and warn on a match. An idle guard
 adds no context tokens. Session-start context and task-aware recall have their own token budgets.
 Distilled notes and dated, role-tagged episodes preserve what happened and when; `auto` selects
-coding or all-domain extraction from the transcript. [How it works](docs/ARCHITECTURE.md).*
+coding or all-domain extraction from the transcript, and `episodic` captures dated episodes with
+zero LLM calls. [How it works](docs/ARCHITECTURE.md).*
 
 **No external database. No account. No telemetry. Zero core pip dependencies.**
 
@@ -70,18 +71,19 @@ by client; use the actual integration recipe ([INTEGRATIONS.md](docs/INTEGRATION
 
 ## The evidence
 
-The repaired-engine comparison completed its approved matrix across LongMemEval-S,
-LoCoMo and MemoryArena Physics, using five systems.
-All use DeepSeek Flash; vector systems share stock bge-m3. **General superiority is
-not established.** Never Twice clears the fixed superiority threshold on the primary
-LoCoMo metric against three rivals, but not Mem0; the other corpora remain inconclusive.
-Native budgets differ, this is one pass, and the timeout policy was amended after observation.
-These results describe the pinned snapshot in the report. Subsequent fixes have not yet
-received a fresh full capture-to-answer comparison.
-[Results, configurations and limits](docs/remeasurement-2026-10-30/README.md) ·
+The [2026-12 held-out confirmatory study](docs/confirmatory-2026-12/README.md) evaluated untouched
+LongMemEval-S, LoCoMo, MemoryArena Physics, and executable coding splits with DeepSeek Flash and
+stock bge-m3. **General superiority is not established.** Zero-LLM-write episodic hybrid retrieval
+(with `xrerank` ON in the primary confirmatory arm) outperformed the matched synthetic `MEMORY.md`
+baseline on LongMemEval-S and LoCoMo under equal
+reader caps; Physics and coding pass rates remained unresolved, single-task coding token usage was
+**inferior**, cross-encoder reranking was inconclusive, and non-admitted external tools are recorded
+as runtime or persistence blocks rather than defeats.
+[2026-12 confirmatory results](docs/confirmatory-2026-12/README.md) ·
+[Earlier 2026-10-30 matrix](docs/remeasurement-2026-10-30/README.md) ·
 [Repair and audit history](docs/REMEASUREMENT.md).
 
-<img src="docs/remeasurement-2026-10-30/paired-contrasts.web.png" alt="All twelve paired score differences for the completed repaired-engine comparison, with simultaneous cluster-bootstrap intervals and sample sizes. The three benchmarks stay separate; negative and uncertain effects are visible." width="880">
+<img src="docs/remeasurement-2026-10-30/paired-contrasts.web.png" alt="Paired score differences from the earlier 2026-10-30 matrix, with simultaneous cluster-bootstrap intervals and sample sizes; negative and uncertain effects are visible." width="880">
 
 The earlier [development pilot](research/v3/REPORT-V3-STAGE-D-RU.md) predates the
 evidence-integrity fixes and reused development cases. Its counts and results remain

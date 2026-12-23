@@ -31,17 +31,19 @@ flowchart TD
 | `config.py` | Cross-platform, env-driven paths & settings (`NEVERTWICE_*`). |
 | `memory_hook.py` / `_engine.py` / `_engine_*.py` | One shared engine namespace: the entrypoint loads ordered source parts for event dispatch, extraction, note writing, supersession, retrieval, injection and locking. The parts are not independently imported modules. |
 | `mcp_server.py` | Zero-dep MCP stdio server → any MCP client. |
-| `memory_search.py` | On-demand recall (shared `search_core`). |
+| `memory_search.py` | On-demand recall (shared `search_core`), BM25 lexical fallback across degraded/CPU routes, and per-result `low_confidence` propagation (including assistant-context evidence). |
+| `modes.py` | Content-based extraction mode selection (`code`, `all`, `auto`) and explicit offline zero-LLM `episodic` mode validation. |
+| `evidence.py` | Pure opt-in `rel_sess` evidence-pack renderer with rank-first admission under `max_chars` and a compact chronological date index (does not alter default `api.recall()` ordering). |
 | `graph.py` | Entity + typed-relation knowledge graph over the notes (faceting, multi-hop, relation-aware recall, Mermaid/DOT/JSON export). Also the opt-in **Brain layer**: typed-entity index, per-entity timeline/evolution, and graph-centrality salience. |
 | `remember.py` / `ingest.py` | Agent self-write / generic transcript ingestion. |
-| `embed_index.py` | (Re)build the embedding cache. |
+| `embed_index.py` | (Re)build the embedding cache or run offline `--text-only` index rebuilds without an embedder/LLM. |
 | `episodic.py` / `episodic_store.py` | Deterministic dated/role-tagged chunks and their canonical atomic Markdown storage. No extra extraction or embedding call. |
 | `consolidate_memory.py` | Sleep-time dedup + compaction + recurrence; stamps Brain-layer salience. |
 | `principles.py` | Optional promotion of rules supported by multiple projects; retirement of unsupported universal notes. |
 | `index_sqlite.py` | Optional SQLite scale-index (derived from markdown): FTS5 + vectors, plus the entity/relation graph tables for fast Brain-layer queries at scale. |
 | `api.py` | The one-import Python surface (`recall`, `remember`, `guards_check`, …). |
 | `capture.py` / `watch.py` | Wrap any LLM client in one line / polling daemon that mines other agents' session logs. |
-| `guards.py` · `anticipate.py` · `causal.py` | Active Memory: executable guards (PreToolUse hot path), trajectory-resemblance warnings, induced causal graph (`what_breaks` / `counterfactual`). |
+| `guards.py` · `anticipate.py` · `causal.py` | Active Memory: executable guards (PreToolUse hot path, including `when`/`unless_line` context predicates), trajectory-resemblance warnings, induced causal graph (`what_breaks` / `counterfactual`). |
 | `integrity.py` | **Graph laws.** Checks the knowledge graph against its own algebra: relation targets resolve, `rel` types are defined, the causal orientation is acyclic, no pair is asserted with a relation *and* its converse, `[[wikilinks]]` resolve. Also reports **vocabulary coherence** - drift between the relation types extraction writes and the ones the causal model reads. Read-only; `--strict` makes it a CI gate. |
 | `lenses.py` / `emit.py` | **Refraction.** A small algebra of pure `store -> View` projections: relational primitives (`where` / `order_by` / `top` / `select`) plus semantic lenses a row-view cannot express - `falsification_frontier` (beliefs nearest to being wrong) and `causal_closure`. Emitters render one View as markdown, mermaid, JSON, or an Obsidian `.base`. |
 | `receipt.py` | The SessionStart injection accounts for itself: what it cost, what the budget refused, what it saved. Never displaces content (appended into leftover room only). |
@@ -198,9 +200,14 @@ each entry's own description; an unrelated note's country is not evidence for th
 **Calibrated score fusion** of the semantic signal (bge-m3 cosine) and the lexical signal
 (BM25), recurrence-weighted, behind an abstention gate (`NEVERTWICE_FUSION=rrf` restores the
 legacy rank fusion). The semantic side runs only if the local embedder answers a fast ping,
-so a busy GPU degrades gracefully to lexical, then to recency; recall never blocks. Two
-opt-in second stages exist for deliberate search: a trained cross-encoder (the measured
-precision win; auto-on once its deps and model are present locally) and a cloud-judge rerank.
+so a busy GPU degrades gracefully to BM25 lexical recall, then to recency; recall never blocks.
+Every result carries the `low_confidence` invariant for query-low, lexical-only, or
+assistant-context hits. `api.format_evidence_pack(...)` groups hits by session
+in relevance order (`rel_sess`) with a budgeted chronological date index while preserving rank-first admission
+under `max_chars`. Two opt-in second stages exist for deliberate search: a trained cross-encoder
+(auto-on once its deps, a GPU-enabled torch build (`cuda` or `hip`), and cached model are present locally; see
+[confirmatory-2026-12/README.md](confirmatory-2026-12/README.md) for why `NEVERTWICE_XRERANK=0` is
+recommended by default pending further ablation, noting that the OFF default does not inherit ON-arm confirmatory claims) and a cloud-judge rerank.
 
 ## Privacy
 

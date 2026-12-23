@@ -27,8 +27,11 @@ capture_session(transcript_text, project="myproj", agent="my-bot")
 ```
 
 `recall` returns a list of dicts (`score, ntype, project, title, stem, description, prevention`)
-and falls back to lexical search when the GPU/Ollama is busy. `remember` writes a typed note.
-`capture_session` runs the full extraction pipeline (Patterns / Mistakes / Decisions + Context).
+and falls back to BM25 lexical search when the GPU/Ollama is busy. Use
+`api.format_evidence_pack(hits, max_chars=...)` for opt-in session-grouped (`rel_sess`) output
+with a chronological date index. `remember` writes a typed note. `capture_session` runs the
+extraction pipeline (Patterns / Mistakes / Decisions + Context), or indexes dated episodic
+Markdown with zero LLM calls when `NEVERTWICE_EXTRACT_MODE=episodic`.
 
 ## Active Memory: guards, anticipation and impact checks
 
@@ -71,7 +74,8 @@ validates the result and prints how to roll back. **The Markdown is never modifi
 touches derived artifacts and state files only. Rolling back is a different operation: it
 restores the backup directory whole, so the notes and the git history go back with it and
 anything written since the backup is lost - `migrate --apply` prints that with the path.
-`--rebuild` reconstructs every derived artifact from the notes; two rebuilds of the same store
+`--rebuild` reconstructs every derived artifact from the notes (pass `--text-only` to rebuild the
+lexical/SQLite index offline without an embedder); two rebuilds of the same store
 produce a **byte-identical** index, because the index is removed before it is rebuilt. The
 embedding cache is deliberately *not* rebuilt without `--include-embeddings`: recreating it
 needs a model, and deleting it on a machine without one destroys work that cannot be recovered.
@@ -372,11 +376,13 @@ engine = RetrieverQueryEngine.from_args(retriever)
 
 ## Optional: the trained reranker  ·  `pip install nevertwice[reranker]`
 
-A purpose-trained cross-encoder (bge-reranker-v2-m3) reorders recall results for a precision
-gain on top of the calibrated fusion: **recall@1 0.55 → 0.61, MRR +0.06 on LongMemEval** (see
-[BENCHMARKS](BENCHMARKS.md) / `research/RETRIEVAL_FUSION.md`). Opting in:
+A purpose-trained cross-encoder (bge-reranker-v2-m3) can reorder recall results on top of
+calibrated fusion. Because the 2026-12 held-out `k=10` evaluation did not confirm a general QA
+advantage over disabling it, we recommend setting `NEVERTWICE_XRERANK=0` unless opting in for
+tight budgets (disabling reranking does not inherit the ON-arm confirmatory claims; see [confirmatory-2026-12/README.md](confirmatory-2026-12/README.md) and
+[BENCHMARKS](BENCHMARKS.md)). Opting in:
 `pip install nevertwice[reranker]`, then one run with `NEVERTWICE_XRERANK=1` (that first run
-downloads the ~2 GB model). From then on it stays on by itself; `=0` forces it off. It imports
+downloads the model). It imports
 torch+transformers lazily, runs best on a GPU, degrades safely to first-stage order if
 unavailable, and flows through everything above: `recall`, the CLI (`memory_search --xrerank`),
 and both framework retrievers.

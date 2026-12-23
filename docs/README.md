@@ -46,6 +46,7 @@ click from here, and `tests/_test_docs_map.py` fails the build if that stops bei
 | Doc | What it answers |
 |---|---|
 | [BENCHMARKS.md](BENCHMARKS.md) | Retrieval quality and hot-path speed, with the command for each |
+| [confirmatory-2026-12/README.md](confirmatory-2026-12/README.md) | 2026-12 held-out confirmatory evaluation: bounded conversational-QA gains, negative coding-token result, reranker ablation, and competitor boundaries |
 | [REMEASUREMENT.md](REMEASUREMENT.md) | R1/R4/R5 repairs, source-verified copy migration, concurrency evidence and the next comparison's controls |
 | [`research/README.md`](../research/README.md) | Every study, its verdict, and the negative results we publish rather than bury |
 | [`research/BASELINES.md`](../research/BASELINES.md) | The baselines a headline has to clear before it may be published, and which ones have not been run |
