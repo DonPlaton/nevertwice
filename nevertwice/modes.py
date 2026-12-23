@@ -35,10 +35,11 @@ import re
 
 __all__ = ["VALID_MODES", "CODE_MARKERS_RE", "ALL_MODE_RUBRIC",
            "resolve_mode", "mode_prompt_rubric",
-           "is_episodic_mode", "episodic_index_enabled", "check_mode_config"]
+           "is_episodic_mode", "is_code_episodic_mode", "is_zero_llm_mode",
+           "episodic_index_enabled", "check_mode_config"]
 
 #: The explicit spellings `NEVERTWICE_EXTRACT_MODE` accepts, beside the default `auto`.
-VALID_MODES = ("code", "all", "auto", "episodic")
+VALID_MODES = ("code", "all", "auto", "episodic", "code-episodic")
 
 #: What makes a transcript a CODING session when the mode is `auto`. Each arm is a shape the
 #: extractor's own coding prompt is written for: a function or class definition, an import, a
@@ -73,11 +74,26 @@ ALL_MODE_RUBRIC = (
 )
 
 
-def is_episodic_mode(mode_env: str | None = None) -> bool:
-    """True only when explicit `episodic` mode is selected (never via `auto`)."""
+def _norm_mode(mode_env: str | None = None) -> str:
     if not mode_env:
         mode_env = os.environ.get("NEVERTWICE_EXTRACT_MODE", "auto")
-    return (mode_env or "auto").strip().lower() == "episodic"
+    m = (mode_env or "auto").strip().lower()
+    return "code-episodic" if m == "code_episodic" else m
+
+
+def is_episodic_mode(mode_env: str | None = None) -> bool:
+    """True only when explicit `episodic` mode is selected (never via `auto`)."""
+    return _norm_mode(mode_env) == "episodic"
+
+
+def is_code_episodic_mode(mode_env: str | None = None) -> bool:
+    """True only when explicit `code-episodic` (or `code_episodic`) mode is selected."""
+    return _norm_mode(mode_env) == "code-episodic"
+
+
+def is_zero_llm_mode(mode_env: str | None = None) -> bool:
+    """True for explicit 0-LLM capture modes (`episodic` or `code-episodic`)."""
+    return _norm_mode(mode_env) in ("episodic", "code-episodic")
 
 
 def episodic_index_enabled() -> bool:
@@ -93,17 +109,18 @@ def check_mode_config(mode_env: str | None = None) -> None:
 
 
 def resolve_mode(mode_env: str | None = None, transcript: str = "") -> str:
-    """`"code"`, `"all"`, or `"episodic"` for this session: explicit wins, `auto` reads text.
+    """`"code"`, `"all"`, `"episodic"`, or `"code-episodic"`: explicit wins, `auto` reads text.
 
     `mode_env` is the caller's value when it has one; None or "" falls back to
     `NEVERTWICE_EXTRACT_MODE` and then to `auto`. An unrecognised value is treated as `auto`
     rather than refused: a typo in an environment variable must not stop a session being
     captured, and `auto` is the conservative reading - it only opens the all-domain prompt for
-    text that carries none of the coding markers. `auto` never selects `episodic`.
+    text that carries none of the coding markers. `auto` never selects `episodic` or
+    `code-episodic`.
     """
-    if not mode_env:
-        mode_env = os.environ.get("NEVERTWICE_EXTRACT_MODE", "auto")
-    m = (mode_env or "auto").strip().lower()
+    m = _norm_mode(mode_env)
+    if m == "code-episodic":
+        return "code-episodic"
     if m == "episodic":
         return "episodic"
     if m == "code":
@@ -114,9 +131,9 @@ def resolve_mode(mode_env: str | None = None, transcript: str = "") -> str:
 
 
 def mode_prompt_rubric(mode: str) -> str:
-    """The extra prompt text for `mode`: "" in code/episodic mode, all-domain rubric otherwise.
+    """The extra prompt text for `mode`: "" in code/episodic/code-episodic mode, else all-domain.
 
     "" is the contract for code mode, not "a small nudge": the coding prompt is the one every
     existing store was measured with, and a byte added to it is a change to that measurement.
     """
-    return "" if (mode or "").strip().lower() in ("code", "episodic") else ALL_MODE_RUBRIC
+    return "" if _norm_mode(mode) in ("code", "episodic", "code-episodic") else ALL_MODE_RUBRIC

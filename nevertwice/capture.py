@@ -82,6 +82,7 @@ class MemorySession:
         self.extract = extract
         self.turns: list[tuple[str, str]] = []
         self.result: dict | None = None
+        self._ledger = None
         # auto_flush: mine whatever is buffered at interpreter exit, so an API agent never
         # has to remember to call flush() - capture becomes hands-off. flush() resets the
         # buffer, so an explicit flush at a conversation boundary makes the atexit one a no-op.
@@ -113,6 +114,20 @@ class MemorySession:
     @property
     def transcript(self) -> str:
         return "\n\n".join(f"{role}: {text}" for role, text in self.turns)
+
+    def recall_delta(self, query: str, *, k: int = 5, max_chars: int = 1200,
+                     coverage_gate: bool | str = True, compact: bool = True,
+                     persist: bool = False, xrerank: bool | None = None) -> dict:
+        """Recall only unseen lessons for this session with compact delta rendering."""
+        if self._ledger is None:
+            self._ledger = _api.session_ledger(
+                self.session_id or f"mem-{id(self)}", persist=persist
+            )
+        return _api.session_recall(
+            query, project=self.project, ledger=self._ledger, k=k,
+            max_chars=max_chars, coverage_gate=coverage_gate,
+            compact=compact, xrerank=xrerank,
+        )
 
     def flush(self) -> dict:
         """Extract from the collected turns, then RESET - so a later flush() does not

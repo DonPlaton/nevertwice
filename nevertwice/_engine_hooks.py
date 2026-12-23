@@ -157,14 +157,7 @@ def emit_prompt_recall(cwd: str, prompt: str, session_id: str) -> None:
                              recency_fallback=False)   # off-topic prompt → stay silent, not noise
     notice = recall_notice()        # B6: read now - the cross-project retrieval below runs its own
     fresh = [h for h in hits if h.get("stem") not in seen
-             and not (quoted_sessions and _derived_from_sessions(h, quoted_sessions))][:PROMPT_RECALL_K]
-    if PROMPT_RECALL_MIN_VALUE > 0 and fresh:
-        # Refuse the weak tail rather than truncate it. Relative to the batch's best hit,
-        # so this behaves the same under RRF and under calibrated fusion.
-        value = _context_group_values(fresh)
-        kept = [h for h in fresh if value.get(h.get("stem", ""), 1.0) >= PROMPT_RECALL_MIN_VALUE]
-        if kept:                       # never abstain into silence on a query that ranked
-            fresh = kept               # something: the top hit always has value 1.0
+             and not (quoted_sessions and _derived_from_sessions(h, quoted_sessions))]
     cross = []
     if INJECT_CROSS_PROJECT:
         cross = [c for c in retrieve_cross_project(
@@ -173,6 +166,50 @@ def emit_prompt_recall(cwd: str, prompt: str, session_id: str) -> None:
                      alive_timeout=PROMPT_RECALL_ALIVE_TIMEOUT,
                      mode=CROSS_PROJECT_MODE)
                  if c.get("stem") not in seen]
+    # Entity/file-coverage abstention gate (V1.1): run BEFORE slicing to PROMPT_RECALL_K
+    # so a matching hit at rank K+1 is not discarded behind non-matching hits 1..K (F6).
+    # Uses only in-memory cache or one read-only SQLite lookup (zero extra .md opens, F10).
+    if COVERAGE_GATE_MODE != "off" and (fresh or cross):
+        _cov_cache: dict[str, str] = {}
+        _cov_loaded = [False]
+
+        def _cov_text(hit: dict) -> str:
+            if not _cov_loaded[0]:
+                _cov_loaded[0] = True
+                _stems = [str(h.get("stem") or "") for h in (fresh + cross) if h.get("stem")]
+                if cache is not None:
+                    for _s in _stems:
+                        _rec = cache.get(_s)
+                        if isinstance(_rec, dict):
+                            _cov_cache[_s] = f"{_rec.get('desc', '')}\n{_rec.get('prevention', '')}"
+                elif _stems:
+                    try:
+                        _idx = _scale_index()
+                        _con = _idx._connect(query_only=True)
+                        try:
+                            _ph = ",".join("?" for _ in _stems)
+                            for _st, _desc, _prev in _con.execute(
+                                    f"SELECT stem, descr, prevention FROM notes WHERE stem IN ({_ph})",
+                                    _stems):
+                                _cov_cache[_st] = f"{_desc or ''}\n{_prev or ''}"
+                        finally:
+                            _con.close()
+                    except Exception:
+                        pass
+            return _cov_cache.get(str(hit.get("stem") or ""), "")
+
+        _sd = _sibling("session_delta")
+        fresh, _ = _sd.filter_by_coverage(prompt, fresh, mode=COVERAGE_GATE_MODE, text_lookup=_cov_text)
+        if cross:
+            cross, _ = _sd.filter_by_coverage(prompt, cross, mode=COVERAGE_GATE_MODE, text_lookup=_cov_text)
+    fresh = fresh[:PROMPT_RECALL_K]
+    if PROMPT_RECALL_MIN_VALUE > 0 and fresh:
+        # Refuse the weak tail rather than truncate it. Relative to the batch's best hit,
+        # so this behaves the same under RRF and under calibrated fusion.
+        value = _context_group_values(fresh)
+        kept = [h for h in fresh if value.get(h.get("stem", ""), 1.0) >= PROMPT_RECALL_MIN_VALUE]
+        if kept:                       # never abstain into silence on a query that ranked
+            fresh = kept               # something: the top hit always has value 1.0
     if not fresh and not cross and not shown:
         return  # nothing new for this prompt → stay silent (self-throttling)
 
@@ -192,6 +229,9 @@ def emit_prompt_recall(cwd: str, prompt: str, session_id: str) -> None:
                     expansions.append((len(parts) + 2 + len(lines), complete))
                 lines.append(line)
                 shown.add(item["stem"])
+                for _earlier in (item.get("earlier") or ()):
+                    if _earlier:
+                        shown.add(_earlier)
         if lines:
             parts.extend(["", label] + lines)
 
@@ -226,7 +266,7 @@ def _publish_prompt_recall(session_id, state, shown, injected):
     }}
     print(json.dumps(payload))
 
-    state["injected"] = list(shown)
+    state["injected"] = sorted(shown)
     state["count"] = int(state.get("count", 0)) + 1
     _save_prompt_recall_state(session_id, state)
     _prune_prompt_recall_state()
@@ -619,7 +659,7 @@ def main():
     # needed (atomic writes guarantee reads see a complete file).
     if event == "SessionStart":
         try:
-            emit_session_start_context(cwd)
+            emit_session_start_context(cwd, session_id=session_id)
         except Exception as e:
             log(f"additionalContext failed: {e}")
         # Backlog catch-up (review 2026-08, two fixes): (1) the cheap filesystem-only

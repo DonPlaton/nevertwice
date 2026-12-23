@@ -1524,7 +1524,7 @@ def _cross_line(r: dict) -> str:
             + (f" - {snip}" if snip else ""))
 
 
-def emit_session_start_context(cwd: str) -> None:
+def emit_session_start_context(cwd: str, session_id: str | None = None) -> None:
     """Print a SessionStart additionalContext payload to stdout so the agent
     starts each session already knowing the project's recent state and past
     lessons - active recall, not a passive log (audit F35). Now injects the
@@ -1674,6 +1674,9 @@ def emit_session_start_context(cwd: str) -> None:
             used[0] += len(line) + 1 + extra
             added = True
             delivered.add(r.get("stem"))
+            for _earlier in (r.get("earlier") or ()):
+                if _earlier:
+                    delivered.add(_earlier)
             rcpt.show()
         if added:
             parts.extend(section)
@@ -1715,3 +1718,12 @@ def emit_session_start_context(cwd: str) -> None:
     # emoji/Cyrillic must be \uXXXX-escaped or print() raises UnicodeEncodeError
     # and the injection is silently lost.
     print(json.dumps(payload))
+    # Seed the session's prompt-recall ledger with stems already delivered here (without
+    # bumping `count`, so PROMPT_RECALL_MODE=="once" and per-session caps stay intact).
+    if session_id and session_id != "unknown" and delivered:
+        _st = _load_prompt_recall_state(session_id)
+        _seen = set(_st.get("injected") or [])
+        _merged = sorted(_seen | {s for s in delivered if s})
+        if _merged != _st.get("injected"):
+            _st["injected"] = _merged
+            _save_prompt_recall_state(session_id, _st)

@@ -543,6 +543,17 @@ INJECT_BUDGET_CHARS = env_int("NEVERTWICE_INJECT_BUDGET_CHARS", 2200)
 # Left in as an opt-in switch, because the trade may well go the other way on a store where
 # recall returns ten hits rather than one and a half.
 INJECT_MIN_VALUE = env_float("NEVERTWICE_INJECT_MIN_VALUE", 0.0)
+# Entity/file-coverage abstention gate for prompt recall (V1.1):
+#   "entities" (default) - abstain when a query names files/symbols absent from hits
+#   "strict" / "1"       - also enforce topic term overlap on plain-prose queries
+#   "off" / "0"          - disable the coverage gate
+COVERAGE_GATE_MODE = (
+    "off" if os.environ.get("NEVERTWICE_COVERAGE_GATE", "entities").strip().lower()
+    in ("0", "off", "false", "no", "none")
+    else "strict" if os.environ.get("NEVERTWICE_COVERAGE_GATE", "entities").strip().lower()
+    in ("1", "strict", "true", "yes")
+    else "entities"
+)
 # The injection reports its own cost, what the budget refused, and what it saved (receipt.py).
 # NO room is reserved: the payload is assembled exactly as without a receipt and the line is
 # appended only into leftover slack (degrading/vanishing rather than displacing a lesson) -

@@ -894,10 +894,10 @@ def _retry_if_silent(extraction: dict, prompt: str, body: str, project_hint: str
 
 
 def capture_backend_available() -> bool:
-    """True when session capture can run: always for valid explicit episodic mode,
-    otherwise delegates to `llm_available()` without redefining it globally."""
+    """True when session capture can run: always for valid explicit 0-LLM modes
+    (`episodic` / `code-episodic`), otherwise delegates to `llm_available()`."""
     _modes = _sibling("modes")
-    if _modes.is_episodic_mode():
+    if _modes.is_zero_llm_mode():
         _modes.check_mode_config()
         return True
     return llm_available()
@@ -1035,7 +1035,8 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
             _from = max(0, int(prior["bytes"]))
         native = (agent == DEFAULT_AGENT
                   and trigger in ("SessionEnd", "PreCompact", "sweep_unprocessed", "process_now")
-                  and os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower() not in ("all", "episodic"))
+                  and os.environ.get("NEVERTWICE_EXTRACT_MODE", "").strip().lower()
+                  not in ("all", "episodic", "code-episodic", "code_episodic"))
         parsed = read_transcript(
             transcript_path, from_byte=_from, include_source_fragments=native,
             source_root=_project_dir_for_cwd(cwd) if native else None)
@@ -1098,6 +1099,139 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
                 "patterns": 0, "mistakes": 0, "decisions": 0,
                 "proposed": dict(zero_counts), "refused": dict(zero_counts),
                 "quarantined": dict(zero_counts), "skipped": dict(zero_counts),
+                "off_topic": dict(zero_counts), "relevant": True,
+            })
+        return True
+
+    if _ext_mode == "code-episodic":
+        project = slug_project(project_hint)
+        started = _dt or datetime.now().astimezone()
+        date = started.strftime("%Y-%m-%d")
+        time_str = started.strftime("%H:%M")
+        # Redact BEFORE extracting so secret fragments can never enter titles, stems,
+        # sibling wikilinks, or YAML frontmatter entities (F1/F2).
+        _raw_ce_items = _sibling("code_episodic").extract_code_signatures(redact_secrets(body))
+        _ce_items = []
+        for _raw_item in _raw_ce_items:
+            _item = dict(_raw_item)
+            _item["title"] = redact_secrets(_strip_lead_icon(str(_item.get("title", "untitled"))))
+            _item["description"] = redact_secrets(str(_item.get("description", "")))
+            _item["prevention"] = redact_secrets(str(_item.get("prevention", "")))
+            _clean_ents = []
+            for _ent in (_item.get("entities") or []):
+                _es = str(_ent)
+                _er = redact_secrets(_es)
+                if _er == _es and "[REDACTED]" not in _er:
+                    _clean_ents.append(_er)
+            _item["entities"] = _clean_ents
+            _ce_items.append(_item)
+        sess_stem = reserve_session_stem(date, time_str, project, session_id)
+        # F8: if a prior attempt crashed after writing a typed note but before
+        # write_session_note(), reuse that note's session stem when the short id matches.
+        _sess_meta = parse_session_stem(sess_stem)
+        if _sess_meta and _ce_items:
+            for _probe in _ce_items:
+                _pnt = _probe.get("ntype", "mistake")
+                if _pnt not in TYPED_TYPES:
+                    _pnt = "mistake"
+                _pstem = typed_stem(date, project, _pnt, _probe["title"])
+                _pfile = VAULT / TYPE_FOLDER[_pnt] / f"{_pstem}.md"
+                if _pfile.exists():
+                    try:
+                        _pfm, _ = _read_frontmatter(_pfile.read_text(encoding="utf-8", errors="replace"))
+                        _existing_sess = str(_pfm.get("session") or "").strip().strip("[]")
+                        _emeta = parse_session_stem(_existing_sess)
+                        if (_emeta and _emeta.get("project") == project
+                                and _emeta.get("short") == _sess_meta.get("short")):
+                            sess_stem = _existing_sess
+                            break
+                    except OSError:
+                        pass
+        links = {nt: [] for nt in TYPED_TYPES}
+        outcome = {nt: {"refused": 0, "quarantined": 0, "skipped": 0} for nt in TYPED_TYPES}
+        proposed = {nt: 0 for nt in TYPED_TYPES}
+        new_notes = []
+        all_tags: list[str] = []
+        seen_sib: set[str] = set()
+        all_siblings: list[str] = []
+        for _item in _ce_items:
+            _nt = _item.get("ntype", "mistake")
+            if _nt not in TYPED_TYPES:
+                _nt = "mistake"
+            _st = typed_stem(date, project, _nt, _item["title"])
+            if _st not in seen_sib:
+                seen_sib.add(_st)
+                all_siblings.append(_st)
+        for _item in _ce_items:
+            _nt = _item.get("ntype", "mistake")
+            if _nt not in TYPED_TYPES:
+                _nt = "mistake"
+            proposed[_nt] += 1
+            _item_tags = _norm_tags(_item.get("tags") or ["code-episodic"])
+            for _t in _item_tags:
+                if _t not in all_tags:
+                    all_tags.append(_t)
+            _why: list[str] = []
+            _stem = write_typed_note(
+                TYPE_FOLDER[_nt], _item, project, date, _item_tags, _nt,
+                session_stem_=sess_stem, siblings=all_siblings, why=_why,
+            )
+            if not _stem:
+                _reason = _why[-1] if _why else "refused"
+                outcome[_nt][_reason if _reason in ("quarantined", "skipped") else "refused"] += 1
+                continue
+            links[_nt].append(_stem)
+            new_notes.append((
+                _stem, _nt, project,
+                _item["title"],
+                _item["description"],
+                _item["prevention"],
+                _item.get("confidence"),
+            ))
+        _ep_fallback_count = 0
+        # F3: only fall back to episodic chunks when code_episodic found 0 coding signatures;
+        # never bypass refusal/quarantine gates by persisting rejected items to Episodes/.
+        if not _ce_items and _modes.episodic_index_enabled():
+            _ep_day, _has_known_day = _resolve_episode_day(_dt, body, _sibling("episodic"))
+            _ep_records = _build_episodic_records(
+                body, _ep_day, _has_known_day, session_id, project, swallow_errors=False)
+            if _ep_records:
+                new_notes = _sibling("episodic_store").persist(
+                    VAULT, session_id, project, _ep_records, load_embed_cache())
+                _ep_fallback_count = len(new_notes)
+        if not new_notes:
+            log(f"Empty code-episodic transcript for {session_id[:8]} - marked, nothing to store")
+            mark_processed(processed_db, session_id, transcript_path, size=t_size)
+            return False
+        # Strict publication order: canonical Markdown -> searchable index -> session note -> watermark.
+        _indexed = update_embeddings(new_notes) if embed else register_note_text(new_notes)
+        if _indexed is False:
+            raise CacheWriteUnavailable(
+                "Memory notes were saved, but search index publication is incomplete; "
+                "preserve the memory files and inspect the storage before retrying.")
+        write_session_note(
+            project, date, time_str,
+            f"Code-episodic capture ({len(new_notes)} note(s))",
+            cwd, session_id, all_tags, links, trigger,
+            agent=agent, stem=sess_stem,
+        )
+        refresh_project_card(project)
+        mark_processed(processed_db, session_id, transcript_path, size=t_size)
+        if any(links.values()):
+            register_written_notes(project, all_tags, links)
+        counts = {nt: len(links[nt]) for nt in TYPED_TYPES}
+        zero_counts = {nt: 0 for nt in TYPED_TYPES}
+        log(f"Done {session_id[:8]} | code-episodic P={counts['pattern']} "
+            f"M={counts['mistake']} D={counts['decision']} ep={_ep_fallback_count} (0 LLM calls)")
+        if run_log is not None:
+            run_log.append({
+                "session_id": session_id, "project": project, "time": time_str,
+                "patterns": counts["pattern"], "mistakes": counts["mistake"],
+                "decisions": counts["decision"],
+                "proposed": dict(proposed),
+                "refused": {nt: outcome[nt]["refused"] for nt in TYPED_TYPES},
+                "quarantined": {nt: outcome[nt]["quarantined"] for nt in TYPED_TYPES},
+                "skipped": {nt: outcome[nt]["skipped"] for nt in TYPED_TYPES},
                 "off_topic": dict(zero_counts), "relevant": True,
             })
         return True

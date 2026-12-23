@@ -245,6 +245,64 @@ def _format_pack_item(hit: dict) -> str:
     return "\n".join(ln for ln in lines if ln)
 
 
+def _format_evidence_pack_with_admitted(
+    results, *, max_chars: int | None = None,
+    metadata: dict | None = None,
+    include_guidance: bool = False,
+) -> tuple[str, list[dict]]:
+    """Internal helper returning ``(rendered_text, admitted_hits)`` for exact delta tracking."""
+    if not results:
+        return "", []
+    valid_rows = [r for r in results if isinstance(r, dict)]
+    if not valid_rows:
+        return "", []
+    text = format_evidence_pack(
+        valid_rows, max_chars=max_chars, metadata=metadata, include_guidance=include_guidance
+    )
+    if not text:
+        return "", []
+    if max_chars is None:
+        return text, valid_rows
+    full = format_evidence_pack(
+        valid_rows, max_chars=None, metadata=metadata, include_guidance=include_guidance
+    )
+    if len(full) <= max_chars:
+        return text, valid_rows
+    # Reproduce exact rank-first admission order to identify the truly admitted subset.
+    def _admit(with_guidance: bool) -> tuple[str, list[dict], int | None]:
+        admitted: list[dict] = []
+        admitted_stems: set[str] = set()
+        first_idx: int | None = None
+        best = ""
+        for idx, row in enumerate(valid_rows):
+            ctx_of = str(row.get("context_of") or "")
+            if ctx_of and ctx_of not in admitted_stems:
+                continue
+            cand = format_evidence_pack(
+                admitted + [row], max_chars=None, metadata=metadata, include_guidance=with_guidance
+            )
+            if len(cand) <= max_chars:
+                admitted.append(row)
+                stem = str(row.get("stem") or "")
+                if stem:
+                    admitted_stems.add(stem)
+                if first_idx is None:
+                    first_idx = idx
+                best = cand
+        return best, admitted, first_idx
+
+    best_g, adm_g, idx_g = _admit(include_guidance)
+    if best_g and (idx_g == 0 or not include_guidance):
+        return best_g, adm_g
+    if include_guidance:
+        best_ng, adm_ng, idx_ng = _admit(False)
+        if idx_ng is not None and (idx_g is None or idx_ng < idx_g):
+            return best_ng, adm_ng
+        if best_g:
+            return best_g, adm_g
+    return text, [valid_rows[0]]
+
+
 def format_evidence_pack(results, *, max_chars: int | None = None,
                          metadata: dict | None = None,
                          include_guidance: bool = False) -> str:

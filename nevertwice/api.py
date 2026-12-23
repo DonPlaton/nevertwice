@@ -55,9 +55,11 @@ import integrity as _integrity
 try:
     from . import evidence as _evidence
     from . import lenses as _lenses
+    from . import session_delta as _session_delta
 except ImportError:                 # run as a script, not as a package
     import evidence as _evidence
     import lenses as _lenses
+    import session_delta as _session_delta
 import emit as _emit
 
 CacheReadUnavailable = m.CacheReadUnavailable
@@ -781,3 +783,95 @@ def okf_index():
     format), so other tools can read what this memory knows. Returns the path written."""
     import interop as _interop
     return _interop.write_okf_index()
+
+
+def session_ledger(session_id: str, *, persist: bool = False) -> _session_delta.SessionDeltaLedger:
+    """Create a session-scoped delta ledger (optionally backed by `.prompt_recall/<sid>.json`)."""
+    state_path = m._prompt_recall_state_path(session_id) if persist else None
+    return _session_delta.SessionDeltaLedger(session_id, state_path=state_path)
+
+
+def session_recall(
+    query: str,
+    project: str | None = None,
+    *,
+    session_id: str | None = None,
+    ledger=None,
+    k: int = 5,
+    max_chars: int = 1200,
+    coverage_gate: bool | str = True,
+    compact: bool = True,
+    persist: bool = False,
+    rerank: bool = False,
+    xrerank: bool | None = None,
+    expand_relations: bool = False,
+    max_expand: int = 5,
+) -> dict:
+    """Recall unseen lessons for a session with coverage abstention and compact delta rendering.
+
+    Leaves `api.recall()` and `RetrievalHit` dicts unchanged. Only stems actually admitted
+    within `max_chars` are marked delivered in `ledger`.
+    """
+    if ledger is None:
+        ledger = session_ledger(session_id or "default", persist=persist)
+    is_prefix = not ledger.prefix_emitted
+    if not query or not query.strip():
+        ledger.abstained_turns += 1
+        return {
+            "text": "", "hits": [], "delivered_stems": [], "skipped_seen": 0,
+            "abstained": True, "reason": "empty_query", "is_prefix": is_prefix, "chars": 0,
+        }
+    fetch_k = max(1, int(k)) + len(ledger.delivered_stems)
+    raw_hits = recall(
+        query, project=project, k=fetch_k, rerank=rerank, xrerank=xrerank,
+        expand_relations=expand_relations, max_expand=max_expand,
+    )
+    if not raw_hits:
+        ledger.abstained_turns += 1
+        return {
+            "text": "", "hits": [], "delivered_stems": [], "skipped_seen": 0,
+            "abstained": True, "reason": "no_hits", "is_prefix": is_prefix, "chars": 0,
+        }
+    unseen, skipped_seen = ledger.filter_unseen(raw_hits)
+    if not unseen:
+        ledger.abstained_turns += 1
+        return {
+            "text": "", "hits": [], "delivered_stems": [], "skipped_seen": skipped_seen,
+            "abstained": True, "reason": "all_seen", "is_prefix": is_prefix, "chars": 0,
+        }
+    kept, _dropped = _session_delta.filter_by_coverage(
+        query, unseen, mode=coverage_gate
+    )
+    kept = kept[:max(1, int(k))]
+    if not kept:
+        ledger.abstained_turns += 1
+        return {
+            "text": "", "hits": [], "delivered_stems": [], "skipped_seen": skipped_seen,
+            "abstained": True, "reason": "coverage_abstain", "is_prefix": is_prefix, "chars": 0,
+        }
+    if compact:
+        text, admitted = _session_delta.format_compact_coding_pack(
+            kept, max_chars=max_chars, is_prefix=is_prefix
+        )
+    else:
+        text, admitted = _evidence._format_evidence_pack_with_admitted(
+            kept, max_chars=max_chars, include_guidance=False
+        )
+    if not text or not admitted:
+        ledger.abstained_turns += 1
+        return {
+            "text": "", "hits": [], "delivered_stems": [], "skipped_seen": skipped_seen,
+            "abstained": True, "reason": "budget_abstain", "is_prefix": is_prefix, "chars": 0,
+        }
+    stems = [h["stem"] for h in admitted if h.get("stem")]
+    ledger.mark_delivered(stems, bump_turn=True)
+    return {
+        "text": text,
+        "hits": admitted,
+        "delivered_stems": stems,
+        "skipped_seen": skipped_seen,
+        "abstained": False,
+        "reason": "ok",
+        "is_prefix": is_prefix,
+        "chars": len(text),
+    }

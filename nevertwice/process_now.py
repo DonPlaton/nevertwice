@@ -49,7 +49,12 @@ def main():
     except ValueError as exc:
         print(f"[ERROR] Invalid extraction mode configuration: {exc}")
         sys.exit(2)
-    print(f"  Extraction LLM : {'episodic (0 LLM calls)' if _modes.is_episodic_mode() else _mh.llm_backend_desc()}")
+    _ext_desc = (
+        "code-episodic (0 LLM calls)" if _modes.is_code_episodic_mode()
+        else "episodic (0 LLM calls)" if _modes.is_episodic_mode()
+        else _mh.llm_backend_desc()
+    )
+    print(f"  Extraction LLM : {_ext_desc}")
     print(BAR)
     print()
 
@@ -158,8 +163,12 @@ def _run(t0: float):
                   f"D={last.get('decisions',0)}", flush=True)
         else:
             failed += 1
-            print(f"           FAIL after {dt:5.1f}s  (LLM extraction failed - check "
-                  f"Gemini key + Ollama; see status.txt)", flush=True)
+            if _mh._sibling("modes").is_zero_llm_mode():
+                print(f"           SKIP/EMPTY after {dt:5.1f}s  (no extractable records in 0-LLM mode)",
+                      flush=True)
+            else:
+                print(f"           FAIL after {dt:5.1f}s  (LLM extraction failed - check "
+                      f"Gemini key + Ollama; see status.txt)", flush=True)
 
     if new:
         _mh.rebuild_index()
@@ -168,8 +177,8 @@ def _run(t0: float):
         _mh.prune_processed_db(db)
     # LLM context-summary compaction belongs to this non-interactive heavy path,
     # not the live hook (which stays GPU-free under the vault lock - audit C4).
-    # Explicit episodic mode must stay at 0 LLM calls here as well.
-    _mh.maintain_contexts(allow_llm=not _mh._sibling("modes").is_episodic_mode())
+    # Explicit 0-LLM modes (episodic / code-episodic) must stay at 0 LLM calls here as well.
+    _mh.maintain_contexts(allow_llm=not _mh._sibling("modes").is_zero_llm_mode())
     _mh.write_status("ProcessNOW", "manual_button", run_log, 0, "process_now_full_scan")
 
     elapsed = time.time() - t0
