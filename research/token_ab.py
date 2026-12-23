@@ -325,10 +325,11 @@ def live_two_arm_ab(sample_n=15, k=3):
 
 
 def _flag_n(name, default):
+    flag = name if name.startswith("--") else f"--{name}"
     for a in sys.argv:
-        if a == f"--{name}":
+        if a == flag:
             return default
-        if a.startswith(f"--{name}="):
+        if a.startswith(f"{flag}="):
             try:
                 return int(a.split("=", 1)[1])
             except ValueError:
@@ -368,7 +369,7 @@ def main():
 
     # distillation-aware A/B (the real lever) - Ollama-backed, opt-in (slow first run)
     dist = None
-    dn = _flag_n("distill", 40)
+    dn = _flag_n("--distill", 40)
     if dn:
         dist = distillation_ab(sample_n=dn)
         if dist:
@@ -387,7 +388,7 @@ def main():
 
     # live two-arm agent run (measured input tokens), opt-in
     live = None
-    ln = _flag_n("live", 15)
+    ln = _flag_n("--live", 15)
     if ln:
         live = live_two_arm_ab(sample_n=ln)
         if live and "blocked" not in live:
