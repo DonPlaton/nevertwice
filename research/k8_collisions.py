@@ -61,7 +61,7 @@ def install_recorder(m) -> None:
 
     def recorder(folder: str, item: object, project: str, date: str, tags: list, ntype: str,
                  session_stem_: str | None = None, siblings: list[str] | None = None,
-                 why: list | None = None) -> str:
+                 why: list | None = None, *, embed: bool = True) -> str:
         #: `why` is the writer's reason channel (review 2026-09-23, R14): process_session passes
         #: it, and a recorder without it raised TypeError on every capture, which the stand's
         #: `except Exception` turned into an error row per case - a stand measuring nothing.
@@ -117,7 +117,7 @@ def install_recorder(m) -> None:
                 "rule_ok": rule_ok, "rule": rule,
             })
         return orig(folder, item, project, date, tags, ntype,
-                    session_stem_=session_stem_, siblings=siblings, why=why)
+                    session_stem_=session_stem_, siblings=siblings, why=why, embed=embed)
 
     m.write_typed_note = recorder
 
