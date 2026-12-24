@@ -347,7 +347,13 @@ elif fixture.exists():
         if isinstance(node, list):
             return [_undated(x) for x in node]
         if isinstance(node, dict):
-            return {k: _undated(v) for k, v in node.items()}
+            out = {k: _undated(v) for k, v in node.items()}
+            # K50 continuation: age labels roll length on the calendar (~9mo -> ~10mo), so
+            # recompute served_chars from the undated served strings to keep every non-age
+            # character count pinned without failing on wall-clock rollovers.
+            if "served" in out and "served_chars" in out and isinstance(out["served"], dict):
+                out["served_chars"] = {q: sum(len(x) for x in v) for q, v in out["served"].items()}
+            return out
         return node
 
     served_lines = [ln for lines in first.get("served", {}).values() for ln in lines]

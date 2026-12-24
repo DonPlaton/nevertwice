@@ -5,6 +5,44 @@ versions are [semantic](https://semver.org). Dates are UTC.
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-24
+
+Release candidate consolidating Milestones V1–V5 (zero manual training, zero core dependencies):
+
+### Added
+- **0-LLM `code-episodic` capture, session-scoped delta injection, and coverage abstention gate**
+  (V1.1): deterministic code-signature extraction, per-session delivered-`stem` ledger avoiding
+  repeated re-injection across turns, and strict entity/file-coverage abstention emitting zero
+  tokens on unrelated queries.
+- **AST/token-aware PreToolUse guard prefilter & oracle `helped/hurt` lifecycle** (V1.2): stdlib
+  `tokenize`/`ast` Python guard prefilter (`nevertwice/guard_ast.py`), automatic reversible
+  `helped/hurt` demotion to `advisory-quiet`, and paired exploit/benign regression corpus
+  (`tests/data/guard_exploits_v2.json`).
+- **Decoupled `xrerank` x `diversify` & retrieval determinism contract** (V2): independent
+  `NEVERTWICE_SESSION_DIVERSIFY` control (default `auto -> True` per 2x2x2 RTX 5090 dev ablation),
+  deterministic stem tie-breaks D1–D5, explicit `(xrerank_fallback)` marker, and 5-run
+  CPU-contention determinism stress suite (`_test_retrieval_determinism_stress.py`).
+- **Multi-agent stdlib discovery, read-only OpenCode SQLite adapter, and `doctor --live`** (V3):
+  `nevertwice/_agent_discovery.py`, `OpenCodeAdapter` with `PRAGMA query_only=ON` polling in
+  `watch.py`, oversized `.jsonl` tail scanning, `install.py --profile` `NEVERTWICE_ENV_FILE`
+  isolation, and live environment diagnostics (Python/Store-stub, Git Bash vs WSL, NTFS ACLs,
+  local model availability).
+- **Data-driven confirmatory figures & offline bundle verifier** (V5):
+  `tools/plot_confirmatory.py` (`docs/confirmatory-2026-12/hero-confirmatory.svg`,
+  `v4-h2h-and-coding.png`, `docs/social-preview-v3.2.png`) and
+  `tools/verify_confirmatory_bundle.py`.
+
+### Fixed
+- Inverted `Fix:` guard synthesis discovered in the frozen V1.3 coding benchmark (`e65065c`).
+- All 12 findings (`F1–F12`) from the independent V3 code review (`3c4dc85`).
+- `research/token_ab.py` `_flag_n` AST checker mismatch (`tools/check_campaign_commands.py --all`
+  passes 62/62).
+
+### Confirmatory Evidence & Limits
+- See `docs/confirmatory-2026-12/README.md` and `summary.json` for full M3 + V1–V4 tables and
+  disclosures. General superiority, parity/equivalence, and rankings for non-admitted external
+  tools (`Graphiti 1.0.1`, `MemPalace 3.12.0`, `Mem0-v2.2-infer`) are NOT claimed.
+
 ### Evidence-integrity review
 
 - Claude transcript ingestion retains string tool results with their call ID and
