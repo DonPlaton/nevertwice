@@ -165,7 +165,7 @@ Identical host offline `BAAI/bge-m3` (`fp16`, `max_length=2048`), identical 6,00
 |---|---|---:|---:|---:|---:|
 | `NeverTwice-v3.2-xr0_dv1` | CPU parity (`0`-LLM) | **57.81%** (74/128) | 22.00% (11/50) | **53.91%** | **$0.00** |
 | `Mem0-v2.2-raw` | Qdrant+BM25 (`infer=False`) | 54.69% (70/128) | 28.00% (14/50) | — | $0.00 |
-| `ClaudeCode-memory-matched` | Synthetic `MEMORY.md` | 42.97% (55/128) | 34.00% (17/50) | 51.50% | **$0.4153** (92.6% of LME-S bill) |
+| `ClaudeCode-memory-matched` | Synthetic `MEMORY.md` | 42.97% (55/128) | 34.00% (17/50) | 51.50% | **$0.4153** (`$0.3953` LME-S, 92.6% of bill; `$0.0200` LoCoMo) |
 | `LangMem-Persistent` | Native `SqliteStore` | 37.50% (48/128) | 24.00% (12/50) | — | $0.00 |
 | `NeverTwice-v3.2-xr1_dv1`† | Separate GPU-CE row | **66.41%** (85/128) | 30.00% (15/50) | 49.81% | **$0.00** |
 

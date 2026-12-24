@@ -4,7 +4,7 @@
 Outputs:
   - docs/confirmatory-2026-12/hero-confirmatory.svg    (pure stdlib vector SVG; embedded in README.md)
   - docs/confirmatory-2026-12/v4-h2h-and-coding.png  (matplotlib 2-panel chart, if matplotlib installed)
-  - docs/social-preview-v3.2.png                     (1280x640 Open Graph card, if matplotlib installed)
+  - docs/social-preview-v3.2.png                     (1280x528 Open Graph card, if matplotlib installed)
 
 Zero hardcoded benchmark numbers: every value is read directly from `summary.json`.
 """
@@ -29,8 +29,10 @@ def _esc(text: str) -> str:
 def _bar_svg(
     x: float, y: float, max_w: float, value: float, max_val: float,
     color: str, label: str, val_text: str, badge: str = "", h: float = 18.0,
+    dashed: bool = False,
 ) -> str:
     w = max(2.0, (value / max_val) * max_w) if max_val > 0 else 2.0
+    dash_attr = ' fill-opacity="0.78" stroke="#f0f6fc" stroke-width="1" stroke-dasharray="4,2"' if dashed else ""
     badge_svg = ""
     if badge:
         bx = x + w + 66
@@ -44,7 +46,7 @@ def _bar_svg(
         f'<text x="{x - 10:.1f}" y="{y + 13:.1f}" text-anchor="end" font-size="11.2" fill="#e5e7eb" '
         f'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">{_esc(label)}</text>'
         f'<rect x="{x:.1f}" y="{y:.1f}" width="{max_w:.1f}" height="{h:.1f}" rx="4" fill="#1f2937"/>'
-        f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="4" fill="{color}"/>'
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="4" fill="{color}"{dash_attr}/>'
         f'<text x="{x + w + 6:.1f}" y="{y + 13:.1f}" font-size="11" font-weight="600" fill="#f9fafb" '
         f'font-family="ui-monospace,SFMono-Regular,Consolas,monospace">{_esc(val_text)}</text>'
         f'{badge_svg}'
@@ -81,17 +83,30 @@ def build_hero_svg(summary: dict) -> str:
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
         'Table 1: CPU embedding parity (solid) · Separate GPU/Native rows dashed</text>',
     ]
+    # Dynamic contrast/bill/coding metrics read strictly from summary.json
+    lm_contrast = next(
+        c for c in v4["locomo_v4"]["parity_contrasts_vs_xr0_dv1"]
+        if c["comparator"] == "LangMem-Persistent"
+    )
+    lm_delta_pp = lm_contrast["mean_delta"] * 100.0
+    lm_exact_p = lm_contrast["holm_exact_p"]
+    lme_rec = v4["longmemeval_s_v4"]["receipts"]
+    lme_total_usd = lme_rec["total"]["go_allowance_usd"]
+    cc_write_lme_usd = lme_rec["by_arm_phase_rep"]["ClaudeCode-memory-matched|write|r0"]["go_allowance_usd"]
+    cc_write_pct = (cc_write_lme_usd / lme_total_usd) * 100.0 if lme_total_usd else 0.0
+    nt_write_usd = v4["receipts_summary"]["nevertwice_write_usd"]
+
     loc_rows = [
-        ("NT xr0_dv1 (CPU)", loc["NeverTwice-v3.2-xr0_dv1"] * 100, "#3fb950", "0-LLM"),
-        ("Mem0 v2.2 raw", loc["Mem0-v2.2-raw"] * 100, "#6e7681", "NS vs xr0"),
-        ("CC-matched (syn.)", loc["ClaudeCode-memory-matched"] * 100, "#d29922", "INCONC"),
-        ("LangMem (SQLite)", loc["LangMem-Persistent"] * 100, "#6e7681", "xr0 +20.3pp*"),
-        ("NT xr1_dv1 (GPU)†", loc["NeverTwice-v3.2-xr1_dv1"] * 100, "#58a6ff", "separate"),
-        ("Claude 2.1.287‡", v4n["judged_acc"] * 100, "#a371f7", "native"),
+        ("NT xr0_dv1 (CPU)", loc["NeverTwice-v3.2-xr0_dv1"] * 100, "#3fb950", "0-LLM", False),
+        ("Mem0 v2.2 raw", loc["Mem0-v2.2-raw"] * 100, "#6e7681", "NS vs xr0", False),
+        ("CC-matched (syn.)", loc["ClaudeCode-memory-matched"] * 100, "#d29922", "INCONC", False),
+        ("LangMem (SQLite)", loc["LangMem-Persistent"] * 100, "#6e7681", f"xr0 +{lm_delta_pp:.1f}pp*", False),
+        ("NT xr1_dv1 (GPU)†", loc["NeverTwice-v3.2-xr1_dv1"] * 100, "#58a6ff", "separate", True),
+        ("Claude 2.1.287‡", v4n["judged_acc"] * 100, "#a371f7", "native", True),
     ]
     yy = 128
-    for lbl, val, col, bdg in loc_rows:
-        parts.append(_bar_svg(172, yy, 180, val, 100.0, col, lbl, f"{val:.1f}%", bdg))
+    for lbl, val, col, bdg, is_dashed in loc_rows:
+        parts.append(_bar_svg(172, yy, 180, val, 100.0, col, lbl, f"{val:.1f}%", bdg, dashed=is_dashed))
         yy += 26
 
     # Right card: LME-S V4 (N=50)
@@ -102,18 +117,18 @@ def build_hero_svg(summary: dict) -> str:
         'LongMemEval-S V4 (N=50 untouched, ALL NS, MDE ~±15pp)</text>',
         '<text x="504" y="112" font-size="10" fill="#8b949e" '
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
-        'CC-matched spent 92.6% of LME-S bill on writes ($0.395) vs $0.00 NT</text>',
+        f'CC-matched spent {cc_write_pct:.1f}% of LME-S bill on writes (${cc_write_lme_usd:.3f}) vs ${nt_write_usd:.2f} NT</text>',
     ]
     lme_rows = [
-        ("CC-matched (syn.)", lme["ClaudeCode-memory-matched"] * 100, "#d29922", "LLM-write"),
-        ("NT xr1_dv1 (GPU)†", lme["NeverTwice-v3.2-xr1_dv1"] * 100, "#58a6ff", "0-LLM"),
-        ("Mem0 v2.2 raw", lme["Mem0-v2.2-raw"] * 100, "#6e7681", "0-LLM"),
-        ("LangMem (SQLite)", lme["LangMem-Persistent"] * 100, "#6e7681", "0-LLM"),
-        ("NT xr0_dv1 (CPU)", lme["NeverTwice-v3.2-xr0_dv1"] * 100, "#3fb950", "trunc. note"),
+        ("CC-matched (syn.)", lme["ClaudeCode-memory-matched"] * 100, "#d29922", "LLM-write", False),
+        ("NT xr1_dv1 (GPU)†", lme["NeverTwice-v3.2-xr1_dv1"] * 100, "#58a6ff", "0-LLM", True),
+        ("Mem0 v2.2 raw", lme["Mem0-v2.2-raw"] * 100, "#6e7681", "0-LLM", False),
+        ("LangMem (SQLite)", lme["LangMem-Persistent"] * 100, "#6e7681", "0-LLM", False),
+        ("NT xr0_dv1 (CPU)", lme["NeverTwice-v3.2-xr0_dv1"] * 100, "#3fb950", "trunc. note", False),
     ]
     yy = 136
-    for lbl, val, col, bdg in lme_rows:
-        parts.append(_bar_svg(636, yy, 180, val, 100.0, col, lbl, f"{val:.1f}%", bdg))
+    for lbl, val, col, bdg, is_dashed in lme_rows:
+        parts.append(_bar_svg(636, yy, 180, val, 100.0, col, lbl, f"{val:.1f}%", bdg, dashed=is_dashed))
         yy += 29
 
     # Bottom wide card: V1.3 Coding + Graphify (N=60 Track A)
@@ -123,16 +138,30 @@ def build_hero_svg(summary: dict) -> str:
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
         'Executable Coding V1.3 Track A (N=60 repos, mean 2a+2b total tokens — lower is better; 0 BAD_JSON)</text>',
     ]
-    nt_nog = ta["NeverTwice-memory-no-guards"]["total_tokens_2a_plus_2b"] / 60.0
-    nt_g = ta["NeverTwice-memory-with-guards"]["total_tokens_2a_plus_2b"] / 60.0
-    st_r = ta["Stateless-reopen"]["total_tokens_2a_plus_2b"] / 60.0
+    def _pass_str(arm_d: dict) -> str:
+        p2a = arm_d["pass_2a"] / arm_d["n_2a"] * 100.0
+        p2b = arm_d["pass_2b"] / arm_d["n_2b"] * 100.0
+        return f"{p2a:.0f}/{p2b:.1f}%" if abs(p2b - round(p2b)) > 0.05 else f"{p2a:.0f}/{p2b:.0f}%"
+
+    nt_nog_d = ta["NeverTwice-memory-no-guards"]
+    nt_g_d = ta["NeverTwice-memory-with-guards"]
+    st_r_d = ta["Stateless-reopen"]
+    nt_nog = nt_nog_d["total_tokens_2a_plus_2b"] / nt_nog_d["n_2a"]
+    nt_g = nt_g_d["total_tokens_2a_plus_2b"] / nt_g_d["n_2a"]
+    st_r = st_r_d["total_tokens_2a_plus_2b"] / st_r_d["n_2a"]
     gf_t = gfy_ta["mean_tokens_2a_plus_2b"]
+    nt_nog_sav = (nt_nog / st_r - 1.0) * 100.0
+    nt_g_sav = (nt_g / st_r - 1.0) * 100.0
+    st_p2a = st_r_d["pass_2a"] / st_r_d["n_2a"] * 100.0
+    st_p2b = st_r_d["pass_2b"] / st_r_d["n_2b"] * 100.0
+    gf_p2a = gfy_ta["pass_2a"] * 100.0
+    gf_p2b = gfy_ta["pass_2b"] * 100.0
     max_tok = max(nt_nog, nt_g, st_r, gf_t) * 1.05
     c_rows = [
-        ("NT-mem (no guards)", nt_nog, "#3fb950", "100/100% pass · -40.1% vs Stateless"),
-        ("NT-mem (with guards)", nt_g, "#2ea043", "100/96.7% pass · -35.9% vs Stateless"),
-        ("Graphify code-only", gf_t, "#58a6ff", "100/100% pass · AST only, lower uncached"),
-        ("Stateless-reopen", st_r, "#f85149", "98.3/100% pass · baseline"),
+        ("NT-mem (no guards)", nt_nog, "#3fb950", f"{_pass_str(nt_nog_d)} pass · {nt_nog_sav:.1f}% vs Stateless"),
+        ("NT-mem (with guards)", nt_g, "#2ea043", f"{_pass_str(nt_g_d)} pass · {nt_g_sav:.1f}% vs Stateless"),
+        ("Graphify code-only", gf_t, "#58a6ff", f"{gf_p2a:.0f}/{gf_p2b:.0f}% pass · AST only, lower uncached*"),
+        ("Stateless-reopen", st_r, "#f85149", f"{st_p2a:.1f}/{st_p2b:.0f}% pass · baseline"),
     ]
     yy = 340
     for lbl, val, col, bdg in c_rows:
@@ -143,7 +172,7 @@ def build_hero_svg(summary: dict) -> str:
     parts += [
         '<text x="28" y="432" font-size="9.6" fill="#8b949e" '
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
-        '*Sole parity SUPERIOR: xr0 vs LangMem Holm exact p=0.0234.  †Separate GPU-CE row (5.7-8.9x slower).  '
+        f'*Sole parity SUPERIOR: xr0 vs LangMem Holm exact p={lm_exact_p:.4f}.  †Separate GPU-CE row (dashed, slower).  '
         '‡Native CLI via DeepSeek proxy (NOT Claude model).  Non-admitted: Graphiti, MemPalace, Mem0-infer.  No SOTA claims.</text>',
         '</svg>',
     ]

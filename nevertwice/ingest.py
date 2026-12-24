@@ -459,7 +459,7 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
             except Exception:
                 pass                                      # a malformed line must not abort the sweep
         if not txt.strip():                               # grew by non-content only (metadata lines,
-            if delta_capable:                             # whitespace) - advance and move on, no LLM
+            if delta_capable and not oversized_tail:      # whitespace) - advance and move on, no LLM
                 _advance(hp, consumed_chars, consumed_hash, f, wm_size)
             skipped += 1
             continue

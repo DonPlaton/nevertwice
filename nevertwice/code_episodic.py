@@ -107,6 +107,8 @@ def _compact(text: str, limit: int) -> str:
 def _bound_text(text: str, limit: int | None = None) -> str:
     if limit is None:
         limit = MAX_SCAN_CHARS
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
     head = limit // 2

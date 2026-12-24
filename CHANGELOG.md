@@ -43,6 +43,8 @@ Release candidate consolidating Milestones V1–V5 (zero manual training, zero c
   disclosures. General superiority, parity/equivalence, and rankings for non-admitted external
   tools (`Graphiti 1.0.1`, `MemPalace 3.12.0`, `Mem0-v2.2-infer`) are NOT claimed.
 
+## [3.0.0-pre] - Historical pre-release notes (evidence-integrity review)
+
 ### Evidence-integrity review
 
 - Claude transcript ingestion retains string tool results with their call ID and

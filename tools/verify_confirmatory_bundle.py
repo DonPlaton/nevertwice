@@ -31,12 +31,18 @@ REQUIRED_SECTIONS = (
 )
 
 BAD_PATTERNS = (
+    re.compile(r"[A-Za-z]:\\(?:Users|Coding|Local_AI_Models|Obsidian|Nevertwice_Conservation)", re.I),
     re.compile(r"[A-Za-z]:\\\\"),
     re.compile(r"C:/Users/", re.I),
     re.compile(r"D:/Coding/", re.I),
     re.compile(r"D:/Local_AI_Models", re.I),
-    re.compile(r"oc_sk_[A-Za-z0-9]{10,}"),
-    re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+/"),
+    re.compile(r"oc_sk_[A-Za-z0-9_-]{10,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
 )
 
 
@@ -68,6 +74,23 @@ def main() -> int:
         errors.append(f"Stage 4B reasoning_tokens != 0: {rec.get('reasoning_tokens')}")
     if float(rec.get("nevertwice_write_usd", -1)) != 0.0:
         errors.append(f"NeverTwice write USD != 0.0: {rec.get('nevertwice_write_usd')}")
+
+    # Check LoCoMo V4 parity delta arithmetic against arm means
+    loc_means = (v4.get("locomo_v4") or {}).get("arm_means", {})
+    for c in (v4.get("locomo_v4") or {}).get("parity_contrasts_vs_xr0_dv1", []):
+        comp = c.get("comparator")
+        if comp in loc_means and "NeverTwice-v3.2-xr0_dv1" in loc_means:
+            got_d = loc_means["NeverTwice-v3.2-xr0_dv1"] - loc_means[comp]
+            if abs(got_d - float(c["mean_delta"])) > 1e-3:
+                errors.append(f"LoCoMo delta mismatch for {comp}: {got_d:.4f} vs {c['mean_delta']}")
+
+    # Check Coding V1.3 Track A zero bad_json and zero write tokens
+    ta = ((data.get("v1_3_coding_v4") or {}).get("track_a_arms")) or {}
+    for arm, d in ta.items():
+        if int(d.get("bad_json_total", -1)) != 0:
+            errors.append(f"Coding Track A bad_json_total != 0 for {arm}: {d.get('bad_json_total')}")
+        if int(d.get("write_tokens_total", -1)) != 0:
+            errors.append(f"Coding Track A write_tokens_total != 0 for {arm}: {d.get('write_tokens_total')}")
 
     # Check Native CLI LoCoMo arithmetic
     nc = ((data.get("v4_native_cli_separate_table") or {}).get("claude_code_2_1_287") or {}).get("locomo_v4", {})

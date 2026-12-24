@@ -349,10 +349,18 @@ elif fixture.exists():
         if isinstance(node, dict):
             out = {k: _undated(v) for k, v in node.items()}
             # K50 continuation: age labels roll length on the calendar (~9mo -> ~10mo), so
-            # recompute served_chars from the undated served strings to keep every non-age
-            # character count pinned without failing on wall-clock rollovers.
-            if "served" in out and "served_chars" in out and isinstance(out["served"], dict):
-                out["served_chars"] = {q: sum(len(x) for x in v) for q, v in out["served"].items()}
+            # subtract each query's AGE match lengths from its recorded served_chars rather
+            # than overwriting served_chars from served (keeps served_chars pinned).
+            if isinstance(node.get("served"), dict) and isinstance(node.get("served_chars"), dict):
+                out["served_chars"] = {
+                    q: (
+                        node["served_chars"][q]
+                        - sum(len(m.group(0)) for x in node["served"][q] for m in AGE.finditer(x))
+                        if q in node["served"] and isinstance(node["served_chars"][q], int)
+                        else node["served_chars"][q]
+                    )
+                    for q in node["served_chars"]
+                }
             return out
         return node
 
