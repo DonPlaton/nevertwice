@@ -160,7 +160,7 @@ def build_hero_svg(summary: dict) -> str:
     c_rows = [
         ("NT-mem (no guards)", nt_nog, "#3fb950", f"{_pass_str(nt_nog_d)} pass · {nt_nog_sav:.1f}% vs Stateless"),
         ("NT-mem (with guards)", nt_g, "#2ea043", f"{_pass_str(nt_g_d)} pass · {nt_g_sav:.1f}% vs Stateless"),
-        ("Graphify code-only", gf_t, "#58a6ff", f"{gf_p2a:.0f}/{gf_p2b:.0f}% pass · AST only, lower uncached*"),
+        ("Graphify code-only", gf_t, "#58a6ff", f"{gf_p2a:.0f}/{gf_p2b:.0f}% pass · AST only, lower uncached§"),
         ("Stateless-reopen", st_r, "#f85149", f"{st_p2a:.1f}/{st_p2b:.0f}% pass · baseline"),
     ]
     yy = 340
@@ -172,8 +172,8 @@ def build_hero_svg(summary: dict) -> str:
     parts += [
         '<text x="28" y="432" font-size="9.6" fill="#8b949e" '
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
-        f'*Sole parity SUPERIOR: xr0 vs LangMem Holm exact p={lm_exact_p:.4f}.  †Separate GPU-CE row (dashed, slower).  '
-        '‡Native CLI via DeepSeek proxy (NOT Claude model).  Non-admitted: Graphiti, MemPalace, Mem0-infer.  No SOTA claims.</text>',
+        f'*Sole parity SUPERIOR: xr0 vs LangMem Holm exact p={lm_exact_p:.4f}.  †GPU-CE row (dashed, slower).  '
+        '‡Native CLI via DeepSeek proxy.  §Cache-hit confound (28.4% vs 9.6-11.6%).  No SOTA claims.</text>',
         '</svg>',
     ]
     return "\n".join(parts) + "\n"

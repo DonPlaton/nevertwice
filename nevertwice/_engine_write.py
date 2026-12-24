@@ -866,7 +866,8 @@ def write_typed_note(folder: str, item, project: str, date: str,
                      tags: list, ntype: str,
                      session_stem_: str | None = None,
                      siblings: list[str] | None = None,
-                     why: list | None = None) -> str:
+                     why: list | None = None,
+                     *, embed: bool = True) -> str:
     #: `why`, when given, receives the reason this call returned what it did: "written",
     #: "refused" (the M-10/W8 unsafe-payload screen), "quarantined" (W7: on disk for review, not
     #: served) or "skipped" (a crash retry of a note this session already quarantined). All three
@@ -1125,8 +1126,13 @@ def write_typed_note(folder: str, item, project: str, date: str,
         # written as superseding its own stem.
         _nd_exclude = ({base_stem, write_stem} | {o.stem for o in to_retire}
                        | {o.stem for o in contested_olds})
-        for old in _near_duplicate_paths(p, project, ntype, title, desc, prevention,
-                                         _nd_exclude, entities=entities):
+        if not embed:
+            _NDUP_LAST_VEC[0] = None
+            _nd_cands = []
+        else:
+            _nd_cands = _near_duplicate_paths(p, project, ntype, title, desc, prevention,
+                                              _nd_exclude, entities=entities)
+        for old in _nd_cands:
             if not _twin_retirement_lossless(old, title, desc, prevention, tags,
                                              project=project, ntype=ntype):
                 log(f"Near-duplicate candidate kept: {old.stem} (replacement not proven lossless)")

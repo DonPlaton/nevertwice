@@ -656,6 +656,20 @@ class CodeEpisodicDeltaTests(unittest.TestCase):
             [{"stem": "s2", "ntype": "mistake", "title": "Auth bug in auth.py checking user id"}],
             mode="entities")[0], [])
 
+        # R1 regression: api.remember(..., embed=False) must NOT call embed_text
+        # (even when WRITE_DEDUP_SIM > 0 and embed_cache_usable() is True).
+        with patch.object(m, "WRITE_DEDUP_SIM", 0.85), \
+                patch.object(m, "embed_cache_usable", return_value=True), \
+                patch.object(m, "embed_text", side_effect=_no_embed):
+            rem_stem = api.remember(
+                "Avoid bare except in parser.py",
+                project=PROJECT, type="mistake",
+                description="Swallowing KeyboardInterrupt in parser.py.",
+                prevention="Catch Exception instead of bare except.",
+                embed=False,
+            )
+        self.assertTrue(rem_stem)
+
         # F8: cross-minute retry after CacheWriteUnavailable must NOT bump recurrence
         db = {}
         retry_tx = (

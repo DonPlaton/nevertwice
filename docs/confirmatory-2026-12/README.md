@@ -182,7 +182,7 @@ Unmodified `claude 2.1.287` and `codex 0.172.0` binaries in isolated profiles (l
 
 | Native CLI | Admission Status | LoCoMo V4 (`160/160`, `K=8`) | Cat-5 Abstention | LME-S V4 | Total Go USD |
 |---|---|---:|---:|---:|---:|
-| `ClaudeCode-native-2.1.287` | `admitted_with_memory` (`14.5–44.0 KiB` `MEMORY.md`+topics) | **68.75%** (88/128) | 29/32 | `3/7` partial (stopped at `$1.00` soft cap) | $1.118133 |
+| `ClaudeCode-native-2.1.287` | `admitted_with_memory` (`14.5–44.0 kB` `MEMORY.md`+topics) | **68.75%** (88/128) | 29/32 | `3/7` partial (stopped at `$1.00` soft cap) | $1.118133 |
 | `codex 0.172.0` | `admitted_stateless_default` (`0/1` cross-process recall) | — | — | — | $0.003002 (adm.) |
 
 - Full-haystack native Auto Memory ingestion cost `$0.1434` on LoCoMo (`+$0.1777` read; `token_f1=0.3116` vs `xr1_dv1` `0.4126`) and exact mean `$0.0952/item` write (`$0.1001/item` w+r Go allowance; `7/20` completed) on LME-S vs `$0.00` write USD for Never Twice. Grand total native receipts `$1.118133` split into `$1.022149` completed proxy + `$0.002799` judge + **`$0.093184` aborted** (`conv-47` timeout `$0.018478` + `LME #8` budget stop `$0.074706`). Descriptive dialogue-level gap vs `xr1_dv1` on LoCoMo: `+2.34 pp [-3.13, +8.59]`, exact `p=0.6719` (`4W/1T/3L`).

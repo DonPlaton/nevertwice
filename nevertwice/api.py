@@ -699,7 +699,10 @@ def remember_lessons_aligned(lessons, *, project: str, embed: bool = True) -> li
                     "supersedes": ln.get("supersedes") or "",
                     "entities": ln.get("entities") or [],
                     "relations": ln.get("relations") or []}
-            stem = m.write_typed_note(m.TYPE_FOLDER[typ], item, proj, date, tag_list, typ)
+            if embed:
+                stem = m.write_typed_note(m.TYPE_FOLDER[typ], item, proj, date, tag_list, typ)
+            else:
+                stem = m.write_typed_note(m.TYPE_FOLDER[typ], item, proj, date, tag_list, typ, embed=False)
             if stem:                       # None == rejected (injection-shaped) - skip it
                 out[idx] = stem
                 written.append(stem)
