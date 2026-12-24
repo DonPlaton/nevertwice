@@ -71,19 +71,18 @@ by client; use the actual integration recipe ([INTEGRATIONS.md](docs/INTEGRATION
 
 ## The evidence
 
-The [2026-12 held-out confirmatory study](docs/confirmatory-2026-12/README.md) evaluated untouched
-LongMemEval-S, LoCoMo, MemoryArena Physics, and executable coding splits with DeepSeek Flash and
-stock bge-m3. **General superiority is not established.** Zero-LLM-write episodic hybrid retrieval
-(with `xrerank` ON in the primary confirmatory arm) outperformed the matched synthetic `MEMORY.md`
-baseline on LongMemEval-S and LoCoMo under equal
-reader caps; Physics and coding pass rates remained unresolved, single-task coding token usage was
-**inferior**, cross-encoder reranking was inconclusive, and non-admitted external tools are recorded
-as runtime or persistence blocks rather than defeats.
-[2026-12 confirmatory results](docs/confirmatory-2026-12/README.md) ·
-[Earlier 2026-10-30 matrix](docs/remeasurement-2026-10-30/README.md) ·
+The [latest confirmatory and head-to-head study](docs/confirmatory-2026-12/README.md) evaluated
+untouched LongMemEval-S, LoCoMo, MemoryArena Physics, and executable coding splits with zero manual
+training and zero LLM writes in episodic modes. **General superiority is not established.**
+Under strict CPU embedding parity, LoCoMo outperformed `LangMem-Persistent`, while the matched
+`MEMORY.md` baseline was inconclusive and `Mem0` raw, LongMemEval-S, and Physics showed no
+significant difference; separate GPU cross-encoder, native Claude Code proxy, and code-only Graphify
+rows are reported apart.
+[Latest confirmatory results](docs/confirmatory-2026-12/README.md) ·
+[Earlier matrix](docs/remeasurement-2026-10-30/README.md) ·
 [Repair and audit history](docs/REMEASUREMENT.md).
 
-<img src="docs/remeasurement-2026-10-30/paired-contrasts.web.png" alt="Paired score differences from the earlier 2026-10-30 matrix, with simultaneous cluster-bootstrap intervals and sample sizes; negative and uncertain effects are visible." width="880">
+<img src="docs/confirmatory-2026-12/hero-confirmatory.svg" alt="Data-driven summary chart showing held-out Docker head-to-head QA results, separate GPU and native CLI rows, and executable coding token savings with the code-only Graphify addendum." width="880">
 
 The earlier [development pilot](research/v3/REPORT-V3-STAGE-D-RU.md) predates the
 evidence-integrity fixes and reused development cases. Its counts and results remain

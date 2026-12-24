@@ -148,3 +148,59 @@ Independent verification completed before publication:
 - Programmatic audit of all 3 D2 analyses (`Physics`, `LoCoMo`, `LME-S`) and D1 Coding (`0` discrepancies against saved JSON analyses).
 - Independent `openai/gpt-6.3-astra#xhigh` claims review reproducing all 28 aggregate contrast summaries and all 5 LoCoMo exact sign-flip tests (`publishable with bounded claims`).
 - Raw per-item answers, receipts, and immutable protocol manifests remain in the unpublished machine-local audit archive (not committed to Git).
+
+---
+
+## 8. v3.2.0 Update — V1.3 Coding Breakthrough, V2 Ablation, V3 Onboarding/Profiling & V4 Held-Out H2H
+
+Generated strictly from [summary.json](summary.json) (verify offline with `python tools/verify_confirmatory_bundle.py`; regenerate charts with `python tools/plot_confirmatory.py`). Zero manual training, zero fine-tuning, zero LLM writes in Never Twice `episodic` / `code-episodic` modes.
+
+![Data-driven v3.2 confirmatory chart generated from summary.json showing V4 Docker head-to-head QA accuracy, separate GPU and native CLI rows, and V1.3 coding token savings with Graphify addendum](hero-confirmatory.svg)
+
+### Table 1 — V4 Stage 4B Docker Linux Matched Head-to-Head (`nevertwice-v4-h2h:py312-offline`)
+
+Identical host offline `BAAI/bge-m3` (`fp16`, `max_length=2048`), identical 6,000-character reader cap, `deepseek-v4.1-flash` (`temperature=0`, `thinking=disabled`, `reasoning_tokens=0` across all `6,865` calls; `6,864` HTTP 200, `1` retried status-0, `0` 429s; exact Go allowance **$0.962531**, list **$1.604224**). Two-container restart-persistence verified offline.
+
+| Arm | Type | LoCoMo V4 (`K=8`, QA-held-out) | LME-S V4 (`N=50` untouched, ALL NS) | Physics V4 (`noise_control_repeat_r3`) | LLM write USD |
+|---|---|---:|---:|---:|---:|
+| `NeverTwice-v3.2-xr0_dv1` | CPU parity (`0`-LLM) | **57.81%** (74/128) | 22.00% (11/50) | **53.91%** | **$0.00** |
+| `Mem0-v2.2-raw` | Qdrant+BM25 (`infer=False`) | 54.69% (70/128) | 28.00% (14/50) | — | $0.00 |
+| `ClaudeCode-memory-matched` | Synthetic `MEMORY.md` | 42.97% (55/128) | 34.00% (17/50) | 51.50% | **$0.4153** (92.6% of LME-S bill) |
+| `LangMem-Persistent` | Native `SqliteStore` | 37.50% (48/128) | 24.00% (12/50) | — | $0.00 |
+| `NeverTwice-v3.2-xr1_dv1`† | Separate GPU-CE row | **66.41%** (85/128) | 30.00% (15/50) | 49.81% | **$0.00** |
+
+- **Primary parity verdict (`xr0_dv1`):** **Only ONE contrast is `SUPERIOR`**: LoCoMo `xr0_dv1` vs `LangMem-Persistent` (**+20.31 pp** `[+13.28, +27.34]`, `8W/0T/0L`, Holm boot `p=0.0006`, Holm exact `p=0.0234`). `xr0_dv1` vs `ClaudeCode-memory-matched` is **`INCONCLUSIVE`** (+14.84 pp, Holm exact `p=0.0938`); vs `Mem0-v2.2-raw` is `NO_SIGNIFICANT_DIFF` (+3.12 pp).
+- **†Separate GPU-CE row (`xr1_dv1`):** 5.7×–8.9× slower query latency (`543.5` vs `95.2 ms` on LoCoMo; `7,812` vs `874 ms` on LME-S). Do not substitute into parity comparisons. On LoCoMo, `xr1_dv1` beat all three matched arms (`+11.72` to `+28.91 pp`, Holm exact `p<=0.0313`) and was `INCONCLUSIVE` vs `xr0_dv1` (+8.59 pp, exact `p=0.0625`).
+- **LME-S granularity confound:** `NeverTwice` episodic notes filled `59–61%` of the 6,000-char cap (truncating long assistant replies: `single-session-assistant` `0/6` vs `6/6` for unchunked `Mem0`/`LangMem`), whereas unchunked sessions crowded out `multi-session` questions (`NeverTwice`/`CC` `4/13` vs `Mem0`/`LangMem` `0/13`). `N=50` has low power (`MDE ~+-15 pp`); **all LME-S contrasts are `NO_SIGNIFICANT_DIFF`**.
+- **Physics `noise_control_repeat_r3`:** Same `20` chains (`86` subtasks, **not** unseen). Half of the `xr0` vs `xr1` `-4.11 pp` NS dip came from identical empty-context `si==0` LLM non-determinism (`39/60` vs `35/60`); `si>0` subtasks were tied (`80/198` vs `76/198` vs `81/198`).
+- **Judge audit scope:** Flip-check `40/40` (`100.0%`, κ=`1.0`); `openai/gpt-6.3-astra#xhigh` cross-family audit `19/20` (κ=`0.8936`). Both graded `xr0_dv1` outputs only (`Astra` slice covered `4/8` dialogues).
+- **Non-admitted competitors (integration outcomes, not benchmark losses):** `Mem0-v2.2-infer` (`HTTP 403` prior to UA header update), `MemPalace 3.12.0` (`TimeoutExpired 120s` offline), `Graphiti 1.0.1` (`api_incompatible`: removed `kuzu_driver`, replaced `OpenAIClient` with `LLMRuntime`). `Mem0-v2.2-raw` ran `infer=False` without spaCy; `LangMem-Persistent` stored unchunked full sessions in native `SqliteStore`.
+
+### Table 2 — Separate Native CLI Table (Harness-Level on DeepSeek Proxy)
+
+Unmodified `claude 2.1.287` and `codex 0.172.0` binaries in isolated profiles (live user configs untouched), routed via local pure-stdlib proxy to `opencode-go/deepseek-v4.1-flash` (`temperature=0`, `thinking=disabled`, `reasoning_tokens=0`). **NOT proprietary Claude or GPT models; never blend with Table 1.**
+
+| Native CLI | Admission Status | LoCoMo V4 (`160/160`, `K=8`) | Cat-5 Abstention | LME-S V4 | Total Go USD |
+|---|---|---:|---:|---:|---:|
+| `ClaudeCode-native-2.1.287` | `admitted_with_memory` (`14.5–44.0 KiB` `MEMORY.md`+topics) | **68.75%** (88/128) | 29/32 | `3/7` partial (stopped at `$1.00` soft cap) | $1.118133 |
+| `codex 0.172.0` | `admitted_stateless_default` (`0/1` cross-process recall) | — | — | — | $0.003002 (adm.) |
+
+- Full-haystack native Auto Memory ingestion cost `$0.1434` on LoCoMo (`+$0.1777` read; `token_f1=0.3116` vs `xr1_dv1` `0.4126`) and exact mean `$0.0952/item` write (`$0.1001/item` w+r Go allowance; `7/20` completed) on LME-S vs `$0.00` write USD for Never Twice. Grand total native receipts `$1.118133` split into `$1.022149` completed proxy + `$0.002799` judge + **`$0.093184` aborted** (`conv-47` timeout `$0.018478` + `LME #8` budget stop `$0.074706`). Descriptive dialogue-level gap vs `xr1_dv1` on LoCoMo: `+2.34 pp [-3.13, +8.59]`, exact `p=0.6719` (`4W/1T/3L`).
+
+### Table 3 — V1.3 Executable Coding (`N=60` Track A, `M=20x4` Track B) + Graphify `0.9.132` Addendum
+
+All coding arms used `json_mode=True` (`0` `BAD_JSON`), `0` `reasoning_tokens`, and `0` LLM write calls (`code-episodic` for Never Twice; `--code-only` tree-sitter AST for Graphify, `prose_local_admitted=false`, capped at `<=1,200` chars).
+
+| Arm | Track A `pass_2a` / `pass_2b` | Track A `tokens_2a` | Track A `2a+2b` total | Track A `2a+2b` uncached | Track B (`M=20x4`) pass / total tok |
+|---|---:|---:|---:|---:|---:|
+| `NeverTwice-memory-no-guards` | **60/60** / **60/60** | **1,233.2** | **2,340.6** | 2,140.1 | 78/80 / 6,284.4 |
+| `NeverTwice-memory-with-guards` | **60/60** / 58/60 | 1,312.3 | 2,504.2 (**-35.91%** vs Stateless) | 2,243.9 | 78/80 / 6,061.4 (`break_even_K=1`) |
+| `Graphify-code-only` (`0.9.132`) | **60/60** / **60/60** | 1,337.3 | 2,619.5 | **1,949.6** | **80/80** / **5,961.9** |
+| `Stateless-reopen` | 59/60 / **60/60** | 2,182.0 | 3,907.2 | 3,519.0 | 75/80 / 7,707.8 |
+
+- **V1.3 & Graphify caveats:** In the frozen V1.3 run, `33/60` learned guards inverted to `Fix:` synthesis (fixed post-run in `e65065c`); `NT-mem+g` showed no gain over `NT-mem-nog`; savings came from skipping `list_files`/`read_file` turns (no irrelevant-memory control); Track B cumulative uncached tokens lost significance at `K=3` (`p=0.1182`) and `K=4` (`p=0.1360`); `exercises_guarded_construct` is small (`n=18`, CP95 upper `0.1533`). `NeverTwice-no-guards` beat `Graphify` on Track A total tokens (`-278.9`, `p=0.0034`), while `Graphify` showed lower uncached tokens (`-190.4` to `-294.3`, `p=0.0`) — **confounded by prompt-cache regime across non-contemporaneous runs** (`28.4%` cache hits for sequential `Graphify` vs `9.6%–11.6%` in earlier interleaved V1.3; do not interpret uncached/cost diffs causally). `Graphify` also logged `2` self-corrected `repeated_mistake` events in Track A (`C27/2a`, `C52/2a`) and `2` in Track B (`C25/T3`, `C27/2a`) while still passing all tests. Track B differences between Never Twice and Graphify were NS (`p=0.35`/`0.81`).
+
+### V2 2×2 Ablation & V3 Isolated Onboarding / Profiling Summary
+
+- **V2 (`xrerank x diversify`, RTX 5090 offline, 0 fallbacks):** `_resolve_diversify("auto") -> True` enabled across budgets (`coding_dev` `N=30` projects: `xr1_dv1 - xr1_dv0` MRR `+0.0028 [+0.0008, +0.0053]`; `LoCoMo dev` `K=2` caveat; `physics_dev` ceiling `1.000`); `NEVERTWICE_XRERANK="auto"` unchanged.
+- **V3 onboarding & airplane-mode:** Real binaries detected (`claude 2.1.287`, `codex-cli 0.172.0`, `opencode v2.4.5`; `cursor NOT_INSTALLED`). Cold-start hooks: `SessionStart` p50/p95 `54.73 / 58.12 ms`, `PreToolUse` `61.55 / 65.75 ms`. FTS5 scaling delta (`100 -> 4,000` notes): `+11.4 ms` (`2.0 s` floor caused by Windows loopback refusal on dead `OLLAMA_HOST`). Offline RTX 5090 `xr1_dv1`: recall p50/p95 **`30.83 / 41.17 ms`**, peak CUDA VRAM **`2,190 MiB`**. Socket-blocked Airplane-Mode: **`0` external network attempts** (`captured=True, recall_hits=1, doctor_ok=True`; `peak_rss_mib` returned `0.0` due to missing ctypes `argtypes`).
