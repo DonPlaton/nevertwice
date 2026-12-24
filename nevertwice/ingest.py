@@ -340,9 +340,10 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
         want = 0
         try:
             if st_size > MAX_SWEEP_BYTES and not rec:
-                if suffix == ".jsonl":
-                    # Tail-scan oversized unwatermarked JSONL sessions (V3.1) instead of
-                    # silently dropping them forever. Skip prefix-watermark advance below.
+                if suffix == ".jsonl" and trigger == "watch":
+                    # Tail-scan oversized unwatermarked JSONL sessions during watch sweeps
+                    # instead of silently dropping them forever. Skip prefix-watermark advance
+                    # below; manual --dir sweeps keep the refuse-by-name cap contract.
                     raw = _ad.tail_text(f, window=MAX_SWEEP_BYTES)
                     tail = raw
                     oversized_tail = True

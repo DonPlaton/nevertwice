@@ -86,9 +86,11 @@ def lines_with(blob: bytes, needles: Iterable[bytes]) -> list[bytes]:
     return out
 
 
-def tail_lines(path: Path, *, window: int = TAIL_BYTES,
+def tail_lines(path: Path, *, window: int | None = None,
                containing: Iterable[bytes] = ()) -> Iterator[bytes]:
     """Yield whole lines from the last `window` bytes of `path` as raw bytes."""
+    if window is None:
+        window = TAIL_BYTES
     if window <= 0:
         return
     try:
@@ -104,7 +106,7 @@ def tail_lines(path: Path, *, window: int = TAIL_BYTES,
     yield from (lines_with(blob, needles) if needles else blob.splitlines())
 
 
-def tail_text(path: Path, *, window: int = TAIL_BYTES,
+def tail_text(path: Path, *, window: int | None = None,
               containing: Iterable[bytes] = ()) -> str:
     """Decode `tail_lines` into UTF-8 text (errors replaced), preserving trailing newline."""
     lines = list(tail_lines(path, window=window, containing=containing))

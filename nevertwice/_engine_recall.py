@@ -820,7 +820,7 @@ def retrieve_relevant(project: str, query: str, k: int,
     # Calibrated score fusion (default) keeps the signal magnitudes; RRF (legacy / the input
     # shape the posterior ranker expects) discards them. Both degrade to whichever signal exists.
     if RETRIEVAL_FUSION == "rrf" or RANKER == "posterior":
-        sem_rank = [s for s, _ in sorted(sem_scores.items(), key=lambda x: (-x[1], x[0]))]
+        sem_rank = [s for s, _ in sorted(sem_scores.items(), key=lambda x: (x[1], x[0]), reverse=True)]
         lex_rank = [s for s, _ in sorted(lex_scores.items(), key=lambda x: (-x[1], x[0]))]
         weighted = ([(sem_rank, RETRIEVAL_SEM_WEIGHT)] if sem_rank else []) + \
                    ([(lex_rank, 1.0)] if lex_rank else [])

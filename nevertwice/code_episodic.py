@@ -104,7 +104,9 @@ def _compact(text: str, limit: int) -> str:
     return cut.rstrip(" ,;:-") + "…"
 
 
-def _bound_text(text: str, limit: int = MAX_SCAN_CHARS) -> str:
+def _bound_text(text: str, limit: int | None = None) -> str:
+    if limit is None:
+        limit = MAX_SCAN_CHARS
     if len(text) <= limit:
         return text
     head = limit // 2

@@ -231,6 +231,42 @@ def _files_match(q: dict[str, set[str]], ha: dict[str, set[str]]) -> bool:
     return True
 
 
+def _hit_raw_text(hit: dict, extra_text: str = "") -> str:
+    parts = [
+        str(hit.get("title") or ""),
+        str(hit.get("description") or hit.get("desc") or ""),
+        str(hit.get("prevention") or ""),
+        str(extra_text or ""),
+    ]
+    entities = hit.get("entities")
+    if isinstance(entities, (list, tuple)):
+        parts.append(" ".join(str(e) for e in entities if e))
+    stem = str(hit.get("stem") or "")
+    if stem and not stem.startswith("episode-"):
+        slug = _TYPED_STEM_PREFIX_RE.sub("", stem)
+        if slug:
+            parts.append(slug.replace("-", " "))
+    return re.sub(r"[-_\s]+", " ", "\n".join(parts).lower()).strip()
+
+
+def _snake_phrase_hits(syms: set[str], norm_text: str) -> int:
+    if not syms or not norm_text:
+        return 0
+    hits = 0
+    for sym in syms:
+        if "_" not in sym:
+            continue
+        parts = [p for p in sym.split("_") if p]
+        if len(parts) < 2 or not all(len(p) >= 2 for p in parts):
+            continue
+        if not any(_is_distinctive_sym(p) for p in parts):
+            continue
+        phrase = " ".join(parts)
+        if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", norm_text):
+            hits += 1
+    return hits
+
+
 def filter_by_coverage(
     query: str,
     hits: list[dict],
@@ -265,6 +301,7 @@ def filter_by_coverage(
             except Exception:
                 extra = ""
         ha = extract_hit_anchors(hit, extra_text=extra)
+        hit_norm = _hit_raw_text(hit, extra_text=extra)
 
         matched = False
         if has_file_anchor:
@@ -275,9 +312,14 @@ def filter_by_coverage(
                 matched = True
             elif non_file_syms and (non_file_syms & ha["symbols"]):
                 matched = True
+            elif non_file_syms and _snake_phrase_hits(non_file_syms, hit_norm) >= 1:
+                matched = True
         elif has_sym_anchor:
             sym_hits = q["symbols"] & (ha["symbols"] | ha["file_stems"])
-            matched = len(sym_hits) >= min_overlap
+            if len(sym_hits) >= min_overlap:
+                matched = True
+            else:
+                matched = len(sym_hits) + _snake_phrase_hits(q["symbols"] - sym_hits, hit_norm) >= min_overlap
         else:
             matched = len(q["terms"] & ha["terms"]) >= min_overlap
 
@@ -397,7 +439,7 @@ class SessionDeltaLedger:
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {"injected": sorted(self.delivered_stems), "count": self.turns}
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8", newline="\n")
             for attempt in range(4):
                 try:
                     os.replace(tmp, self.state_path)
