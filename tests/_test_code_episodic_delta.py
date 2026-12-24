@@ -645,6 +645,16 @@ class CodeEpisodicDeltaTests(unittest.TestCase):
             "Fix rotateRefreshToken", auth_hit, mode="entities")[0], [])
         self.assertEqual(session_delta.filter_by_coverage(
             "Fix MAX_RETRY_LIMIT", auth_hit, mode="entities")[0], [])
+        # F8 regressions: snake_phrase matches phrasing when no conflicting file exists,
+        # but must NOT bypass an explicit file mismatch when the hit names another file.
+        self.assertEqual(len(session_delta.filter_by_coverage(
+            "question about pin_memory",
+            [{"stem": "s1", "ntype": "pattern", "title": "pin memory tuning"}],
+            mode="entities")[0]), 1)
+        self.assertEqual(session_delta.filter_by_coverage(
+            "Fix user_id in billing.py",
+            [{"stem": "s2", "ntype": "mistake", "title": "Auth bug in auth.py checking user id"}],
+            mode="entities")[0], [])
 
         # F8: cross-minute retry after CacheWriteUnavailable must NOT bump recurrence
         db = {}

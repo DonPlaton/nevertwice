@@ -344,6 +344,8 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
                     # Tail-scan oversized unwatermarked JSONL sessions during watch sweeps
                     # instead of silently dropping them forever. Skip prefix-watermark advance
                     # below; manual --dir sweeps keep the refuse-by-name cap contract.
+                    print(f"[ingest] tail-scan {f.name}: {st_size} bytes > cap {MAX_SWEEP_BYTES} "
+                          f"(reading last {MAX_SWEEP_BYTES} bytes)", file=sys.stderr)
                     raw = _ad.tail_text(f, window=MAX_SWEEP_BYTES)
                     tail = raw
                     oversized_tail = True
@@ -412,6 +414,10 @@ def ingest_files(files, project, agent, db, *, trigger="ingest-sweep",
                     continue
                 head_chars, head_h, tail, over_cap = 0, hashlib.sha1(), raw, False
         if raw is not None and not raw.strip():
+            if oversized_tail:
+                print(f"[ingest] skip {f.name}: oversized tail contained no complete line within cap {MAX_SWEEP_BYTES}",
+                      file=sys.stderr)
+                skipped += 1
             continue                                      # an empty file has nothing to mine
         mine_raw = tail
         if suffix == ".jsonl" and mine_raw and not mine_raw.endswith("\n"):

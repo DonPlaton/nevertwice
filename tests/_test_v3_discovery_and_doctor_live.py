@@ -266,6 +266,16 @@ class V3DiscoveryAndDoctorLiveTests(unittest.TestCase):
         self.assertEqual((new_e, sk_e, errs_e), (0, 1, 0))
         self.assertEqual(ingest.load_watermarks(), wm_before)
 
+        # F9 regression: oversized watch .jsonl whose single trailing line exceeds cap
+        # (so tail_text returns "") must increment skipped, leave errors=0 and watermarks clean.
+        one_huge_line = self.tmp / "oversized_single_line.jsonl"
+        one_huge_line.write_bytes((json.dumps({"role": "user", "content": "x" * 4096}) + "\n").encode("utf-8"))
+        with patch.object(ingest, "MAX_SWEEP_BYTES", 2048), \
+             patch.object(m, "process_session", side_effect=_fake_ps):
+            new_h, sk_h, _st_h, errs_h = ingest.ingest_files([one_huge_line], "demo", "codex", db, trigger="watch", settle_s=0)
+        self.assertEqual((new_h, sk_h, errs_h), (0, 1, 0))
+        self.assertEqual(ingest.load_watermarks(), wm_before)
+
     def test_watch_polls_settled_opencode_sessions_by_db_timestamp(self):
         oc_root = self.tmp / "oc_watch"
         db_path = oc_root / "opencode.db"

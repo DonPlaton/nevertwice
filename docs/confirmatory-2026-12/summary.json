@@ -4074,7 +4074,7 @@
           },
           "local_models": {
             "status": "warn",
-            "detail": "Ollama unreachable at htt<redacted-local-path>; running in zero-model pure-lexical mode"
+            "detail": "Ollama unreachable at http://127.0.0.1:1; running in zero-model pure-lexical mode"
           }
         }
       }

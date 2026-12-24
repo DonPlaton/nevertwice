@@ -259,7 +259,7 @@ def _snake_phrase_hits(syms: set[str], norm_text: str) -> int:
         parts = [p for p in sym.split("_") if p]
         if len(parts) < 2 or not all(len(p) >= 2 for p in parts):
             continue
-        if not any(_is_distinctive_sym(p) for p in parts):
+        if not any(len(p) >= 3 and _is_distinctive_sym(p) for p in parts):
             continue
         phrase = " ".join(parts)
         if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", norm_text):
@@ -301,7 +301,6 @@ def filter_by_coverage(
             except Exception:
                 extra = ""
         ha = extract_hit_anchors(hit, extra_text=extra)
-        hit_norm = _hit_raw_text(hit, extra_text=extra)
 
         matched = False
         if has_file_anchor:
@@ -312,14 +311,14 @@ def filter_by_coverage(
                 matched = True
             elif non_file_syms and (non_file_syms & ha["symbols"]):
                 matched = True
-            elif non_file_syms and _snake_phrase_hits(non_file_syms, hit_norm) >= 1:
+            elif not ha["files"] and non_file_syms and _snake_phrase_hits(non_file_syms, _hit_raw_text(hit, extra_text=extra)) >= 1:
                 matched = True
         elif has_sym_anchor:
             sym_hits = q["symbols"] & (ha["symbols"] | ha["file_stems"])
             if len(sym_hits) >= min_overlap:
                 matched = True
             else:
-                matched = len(sym_hits) + _snake_phrase_hits(q["symbols"] - sym_hits, hit_norm) >= min_overlap
+                matched = len(sym_hits) + _snake_phrase_hits(q["symbols"] - sym_hits, _hit_raw_text(hit, extra_text=extra)) >= min_overlap
         else:
             matched = len(q["terms"] & ha["terms"]) >= min_overlap
 
