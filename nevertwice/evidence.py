@@ -47,8 +47,10 @@ _REMIND_RECALL_RE = re.compile(
 )
 _PERSONAL_USER_FACT_RE = re.compile(
     r"\b(?:my|mine|did\s+i|do\s+i|does\s+my|am\s+i|was\s+i|have\s+i|had\s+i|where\s+i|"
-    r"i\s+(?:live|work|own|have|had|am|was|bought|booked|chose|picked|selected|decided|"
-    r"adopted|ordered|preferred|named|called|visited)|"
+    r"i\s+(?:live|work|own|have|had|bought|booked|chose|picked|selected|decided|"
+    r"adopted|ordered|preferred|named|called|visited|"
+    r"(?:am|was)(?!\s+(?:going|wondering|thinking|looking|reading|checking|reviewing|"
+    r"hoping|trying|revisiting|scanning|browsing|scrolling)\b))|"
     r"мой|моя|моё|мое|мои|моего|моей|моих|где\s+я|что\s+я|какой\s+[\w\s]{0,20}\s+я)\b",
     re.I,
 )

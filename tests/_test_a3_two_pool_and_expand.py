@@ -70,6 +70,7 @@ class DefectAPropositionGate(unittest.TestCase):
             "Going back to our previous chat about API design, what endpoints did we discuss?",
             "What steps did you outline for deployment?",
             "Going through our previous conversation about fashion brands. Can you remind me of the brand that uses natural rubber?",
+            "I was going through our previous conversation about design systems. I was wondering if you could remind me of the component that handles modals?",
             "Что ты имел в виду в прошлом разговоре?",
             "Какие пункты мы наметили для проекта?",
         )
@@ -85,6 +86,8 @@ class DefectAPropositionGate(unittest.TestCase):
             "We discussed Paris and Rome. Which city did I decide on?",
             "You were referring to Paris. Which city did I actually pick?",
             "In our previous conversation, I mentioned my dog. Can you remind me what my dog's name is?",
+            "In our previous conversation, I mentioned where I was born. Can you remind me where I was born?",
+            "I was reviewing our previous conversation about my apartment. Can you remind me what my rent is?",
             "Can you remind me where I live?",
             "Can you remind me what my sister's birthday is?",
             "В прошлом разговоре какой город я выбрал?",
