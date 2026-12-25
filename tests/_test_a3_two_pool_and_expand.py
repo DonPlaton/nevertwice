@@ -64,10 +64,35 @@ class DefectAPropositionGate(unittest.TestCase):
             "You recommended Paris. What else did you suggest?",
             "I bought a laptop. What did you suggest for it?",
             "What did you suggest? I chose the red one.",
+            "What kind of authentication methods were you referring to?",
+            "Can you remind me what options you were referring to?",
+            "Can you remind me what were the three objectives we outlined for the project?",
+            "Going back to our previous chat about API design, what endpoints did we discuss?",
+            "What steps did you outline for deployment?",
+            "Going through our previous conversation about fashion brands. Can you remind me of the brand that uses natural rubber?",
+            "Что ты имел в виду в прошлом разговоре?",
+            "Какие пункты мы наметили для проекта?",
         )
         for q in allowed:
             with self.subTest(query=q):
                 self.assertTrue(evidence.allows_assistant_evidence(q), q)
+
+    def test_prior_conversation_recall_never_leaks_on_personal_user_facts(self):
+        forbidden = (
+            "In our previous conversation, which city did I choose?",
+            "Going back to our previous conversation about laptops, can you remind me which laptop I bought?",
+            "In our earlier chat about hotels, what hotel did I book?",
+            "We discussed Paris and Rome. Which city did I decide on?",
+            "You were referring to Paris. Which city did I actually pick?",
+            "In our previous conversation, I mentioned my dog. Can you remind me what my dog's name is?",
+            "Can you remind me where I live?",
+            "Can you remind me what my sister's birthday is?",
+            "В прошлом разговоре какой город я выбрал?",
+            "Мы обсуждали три ноутбука, но какой ноутбук я купил?",
+        )
+        for q in forbidden:
+            with self.subTest(query=q):
+                self.assertFalse(evidence.allows_assistant_evidence(q), q)
 
     def test_recall_blocks_assistant_on_preamble_trap_under_both_pool_modes(self):
         vault = make_sandbox(m, offline=True)

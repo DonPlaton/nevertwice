@@ -17,13 +17,39 @@ ASSISTANT_QUERY_RE = re.compile(
 )
 _PRIOR_SPEECH_RE = re.compile(
     r"\b(?:(?:you|(?:the\s+)?assistant)\s+"
-    r"(?:(?:had|have|has|previously|earlier|once|already)\s+){0,2}"
-    r"(?:said|told|mentioned|suggested|recommended|proposed|explained|advised)|"
-    r"did\s+(?:you|(?:the\s+)?assistant)\s+"
-    r"(?:say|tell|mention|suggest|recommend|propose|explain|advise)|"
+    r"(?:(?:had|have|has|were|was|previously|earlier|once|already)\s+){0,2}"
+    r"(?:said|told|mentioned|suggested|recommended|proposed|explained|advised|"
+    r"referred|referring|outlined|discussed|covered|described|drafted|shared|showed|wrote|answered)|"
+    r"(?:did|were|was)\s+(?:you|(?:the\s+)?assistant)\s+"
+    r"(?:(?:previously|earlier|once|already)\s+){0,2}"
+    r"(?:say|tell|mention|suggest|recommend|propose|explain|advise|"
+    r"refer|referring|outline|discuss|cover|describe|draft|share|show|write|answer)|"
+    r"we\s+(?:(?:had|have|previously|earlier|once|already)\s+){0,2}"
+    r"(?:outlined|discussed|drafted|reviewed|covered|went\s+over|talked\s+about)|"
+    r"did\s+we\s+(?:(?:previously|earlier|once|already)\s+){0,2}"
+    r"(?:outline|discuss|draft|review|cover|go\s+over|talk\s+about)|"
     r"(?:ты|вы|ассистент\w*)\s+(?:(?:раньше|ранее|тогда|мне|уже)\s+){0,2}"
     r"(?:говорил\w*|сказал\w*|упоминал\w*|советовал\w*|предлагал\w*|предложил\w*|"
-    r"рекомендовал\w*|объяснял\w*|объяснил\w*|писал\w*|написал\w*))\b",
+    r"рекомендовал\w*|объяснял\w*|объяснил\w*|писал\w*|написал\w*|"
+    r"имел\w*\s+в\s+виду|наметил\w*|обсуждал\w*|описал\w*|указывал\w*)|"
+    r"мы\s+(?:(?:раньше|ранее|тогда|уже)\s+){0,2}"
+    r"(?:наметил\w*|обсуждал\w*|составил\w*|разбирал\w*))\b",
+    re.I,
+)
+_PRIOR_CONV_PREAMBLE_RE = re.compile(
+    r"\b(?:(?:our\s+)?(?:previous|earlier|last|prior)\s+(?:conversation|chat|session|discussion)|"
+    r"прошл(?:ом|ой|ую|ой)\s+(?:разговор\w*|бесед\w*|сесси\w*|обсуждени\w*))\b",
+    re.I,
+)
+_REMIND_RECALL_RE = re.compile(
+    r"\b(?:remind\s+me|can\s+you\s+recall|напомни\w*)\b",
+    re.I,
+)
+_PERSONAL_USER_FACT_RE = re.compile(
+    r"\b(?:my|mine|did\s+i|do\s+i|does\s+my|am\s+i|was\s+i|have\s+i|had\s+i|where\s+i|"
+    r"i\s+(?:live|work|own|have|had|am|was|bought|booked|chose|picked|selected|decided|"
+    r"adopted|ordered|preferred|named|called|visited)|"
+    r"мой|моя|моё|мое|мои|моего|моей|моих|где\s+я|что\s+я|какой\s+[\w\s]{0,20}\s+я)\b",
     re.I,
 )
 _FACTUAL_CHOICE_RE = re.compile(
@@ -178,11 +204,17 @@ def classify_query_intent(query: str | None) -> str:
         if _PRIOR_SPEECH_HEAD_RE.search(seg):
             return "speech"
     if questions:
+        has_prior_conv = bool(_PRIOR_CONV_PREAMBLE_RE.search(text))
         for seg in questions:
             tail = _COMMA_QUESTION_TAIL_RE.search(seg)
             target = tail.group(1).strip() if tail else seg
             if _segment_allows_assistant(target):
                 return "speech" if (_PRIOR_SPEECH_RE.search(target) or _PRIOR_ARTIFACT_RE.search(target)) else "advice"
+            if (has_prior_conv and _REMIND_RECALL_RE.search(target)
+                    and not _FACTUAL_HEAD_RE.search(target)
+                    and not _FACTUAL_CHOICE_RE.search(target)
+                    and not _PERSONAL_USER_FACT_RE.search(target)):
+                return "speech"
         return "factual"
     if _segment_allows_assistant(text):
         return "speech" if (_PRIOR_SPEECH_RE.search(text) or _PRIOR_ARTIFACT_RE.search(text)) else "advice"
