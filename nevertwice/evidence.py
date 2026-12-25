@@ -1,6 +1,7 @@
 """Shared role eligibility for derived retrieval views; no engine or store imports."""
 from __future__ import annotations
 
+import os
 from datetime import datetime
 import re
 
@@ -60,6 +61,13 @@ _FACTUAL_HEAD_RE = re.compile(
     re.I,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;\n])\s+")
+_COMMA_QUESTION_TAIL_RE = re.compile(
+    r",\s*(?:so|but|and|now|therefore|however|yet|then|но|а|и|поэтому|так\s+что)\s+"
+    r"((?:what|which|who|where|when|why|how|did|do|does|is|are|was|were|has|have|had|"
+    r"can|could|should|would|какой|какую|какое|какие|что|кто|где|когда|почему|зачем|как)"
+    r"\b[^.!?\n]*\?)\s*\Z",
+    re.I,
+)
 _SYSTEM_MARKER_RE = re.compile(r"\[System context\]")
 _TOOL_MARKER_RE = re.compile(r"\[Tool observation; not a user assertion\]")
 _CONTINUATION_LIST_RE = re.compile(
@@ -169,8 +177,10 @@ def classify_query_intent(query: str | None) -> str:
             return "speech"
     if questions:
         for seg in questions:
-            if _segment_allows_assistant(seg):
-                return "speech" if (_PRIOR_SPEECH_RE.search(seg) or _PRIOR_ARTIFACT_RE.search(seg)) else "advice"
+            tail = _COMMA_QUESTION_TAIL_RE.search(seg)
+            target = tail.group(1).strip() if tail else seg
+            if _segment_allows_assistant(target):
+                return "speech" if (_PRIOR_SPEECH_RE.search(target) or _PRIOR_ARTIFACT_RE.search(target)) else "advice"
         return "factual"
     if _segment_allows_assistant(text):
         return "speech" if (_PRIOR_SPEECH_RE.search(text) or _PRIOR_ARTIFACT_RE.search(text)) else "advice"
@@ -438,6 +448,86 @@ def complete_context(hits: list[dict], neighbors: dict, query: str | None,
 
 _VALID_CONTEXT_KEYS = frozenset(("capture", "position", "previous", "next"))
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_QTY_UNIT_RE = re.compile(
+    r"(?:\$\s?\d+(?:[.,]\d+)?|\b\d+(?:[.,]\d+)?\s*(?:%|ms|s|sec|seconds?|min|minutes?|h|hr|hrs|hours?|"
+    r"days?|weeks?|months?|years?|g|kg|mg|lb|lbs|oz|mm|cm|m|km|ft|in|sqft|sq\s?ft|sessions?|items?|times?|x)\b|\b\d+(?:[.,]\d+)?\b)",
+    re.I,
+)
+_NEGATION_CONFLICT_RE = re.compile(
+    r"\b(?:not|never|no\s+longer|switched|changed|moved|replaced|canceled|cancelled|"
+    r"stopped|instead|updated|prior|superseded|не|больше\s+не|переш[её]л|изменил|отменил)\b",
+    re.I,
+)
+_COV_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "which", "when",
+    "where", "who", "how", "did", "does", "was", "were", "are", "have", "has", "had",
+    "about", "into", "your", "you", "not", "now", "before", "after", "only", "also",
+    "is", "it", "in", "on", "at", "to", "of", "by", "as", "an", "my", "our", "their",
+    "confirmed", "user", "fact", "assistant", "context", "suggestion", "hypothetical",
+})
+
+
+def _resolve_marginal_pack(flag: bool | None) -> bool:
+    if flag is not None:
+        return bool(flag)
+    return os.environ.get("NEVERTWICE_MARGINAL_PACK", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _body_tokens(hit: dict) -> set[str]:
+    body = source_body(hit)
+    return {t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]+", body.lower())
+            if len(t) > 1 and t not in _COV_STOPWORDS}
+
+
+def _coverage_features(hit: dict, query_terms: set[str]) -> set[str]:
+    """Extract query-relevant entities, events, dates, and quantities from source_body only."""
+    body = source_body(hit)
+    feats: set[str] = set()
+    for d in _ISO_DATE_RE.findall(body):
+        feats.add(f"date:{d}")
+    for q in _QTY_UNIT_RE.findall(body):
+        feats.add(f"qty:{re.sub(r'\\s+', '', q.lower())}")
+    for ent in re.findall(r"\b(?:[A-Z][A-Za-z0-9]*[A-Z0-9][A-Za-z0-9]*|[A-Z][a-z]{2,})\b", body):
+        el = ent.lower()
+        if el not in _COV_STOPWORDS:
+            feats.add(f"ent:{el}")
+    toks = _body_tokens(hit)
+    if query_terms:
+        for t in (toks & query_terms):
+            feats.add(f"q:{t}")
+    else:
+        for t in toks:
+            feats.add(f"t:{t}")
+    return feats
+
+
+def _conflict_partner_map(rows: list[dict], meta_map: dict) -> dict[int, set[int]]:
+    """Identify likely conflicting/updating statement pairs sharing subject/property."""
+    partners: dict[int, set[int]] = {i: set() for i in range(len(rows))}
+    toks_list = [_body_tokens(r) for r in rows]
+    qty_list = [{re.sub(r"\s+", "", q.lower()) for q in _QTY_UNIT_RE.findall(source_body(r))} for r in rows]
+    dates = [_statement_date(r, meta_map.get(str(r.get("stem") or ""))) for r in rows]
+    negs = [bool(_NEGATION_CONFLICT_RE.search(source_body(r))) for r in rows]
+    for i in range(len(rows)):
+        ti = toks_list[i]
+        if not ti:
+            continue
+        for j in range(i + 1, len(rows)):
+            tj = toks_list[j]
+            shared = ti & tj
+            if len(shared) < 2 and not (
+                len(shared) == 1 and any(any(ch.isdigit() or ch.isupper() for ch in w) for w in
+                                         re.findall(r"\b[A-Za-z][A-Za-z0-9_]{3,}\b", source_body(rows[i]))
+                                         if w.lower() in shared)
+            ):
+                continue
+            diff_qty = bool(qty_list[i] and qty_list[j] and qty_list[i] != qty_list[j])
+            diff_neg = negs[i] != negs[j] or (negs[i] and negs[j])
+            diff_date = bool(dates[i] and dates[j] and dates[i] != dates[j])
+            if (diff_qty or diff_neg) and diff_date:
+                partners[i].add(j)
+                partners[j].add(i)
+    return partners
 _FRAME_DATE_RE = re.compile(r"\A\[Date:\s*(\d{4}-\d{2}-\d{2})(?:\s*\|[^\]]*)?\]")
 _EPISODE_STEM_DATE_RE = re.compile(r"\Aepisode-(\d{4}-\d{2}-\d{2})-")
 _TYPED_STEM_DATE_RE = re.compile(r"\A(\d{4}-\d{2}-\d{2})-")
@@ -598,7 +688,9 @@ def _format_evidence_pack_with_admitted(
 
 def format_evidence_pack(results, *, max_chars: int | None = None,
                          metadata: dict | None = None,
-                         include_guidance: bool = False) -> str:
+                         include_guidance: bool = False,
+                         marginal_pack: bool | None = None,
+                         query: str | None = None) -> str:
     """Render ranked hits grouped by session in relevance order (`rel_sess`).
 
     Pure and read-only (no engine, filesystem, or clock access):
@@ -714,6 +806,102 @@ def format_evidence_pack(results, *, max_chars: int | None = None,
     full = _render_subset(valid_rows, include_guidance)
     if len(full) <= max_chars:
         return full
+
+    if _resolve_marginal_pack(marginal_pack):
+        q_terms = {t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]+", (query or "").lower())
+                   if len(t) > 1 and t not in _COV_STOPWORDS}
+        toks_list = [_body_tokens(r) for r in valid_rows]
+        feats_list = [_coverage_features(r, q_terms) for r in valid_rows]
+        scores = [float(r.get("score") or 0.0) for r in valid_rows]
+        anchor_score = max(scores[0], 0.0)
+        rel_floor = 0.25 * anchor_score if anchor_score > 0.0 else 0.0
+        conflict_map = _conflict_partner_map(valid_rows, meta_map)
+
+        def _jaccard(a: set[str], b: set[str]) -> float:
+            if not a or not b:
+                return 0.0
+            return len(a & b) / float(len(a | b))
+
+        selected_idx: list[int] = []
+        selected_set: set[int] = set()
+        admitted_stems: set[str] = set()
+        covered: set[str] = set()
+        cur_rendered = ""
+
+        # 1. Protect rank-0 authoritative anchor unconditionally (plus conflict partner if it fits).
+        first_bundle = [0] + sorted(j for j in conflict_map.get(0, ()) if j != 0)
+        cand_full_bundle = _render_subset([valid_rows[i] for i in first_bundle], include_guidance)
+        if len(cand_full_bundle) <= max_chars:
+            selected_idx.extend(first_bundle)
+            cur_rendered = cand_full_bundle
+        else:
+            cand_anchor = _render_subset([valid_rows[0]], include_guidance)
+            if len(cand_anchor) <= max_chars:
+                selected_idx.append(0)
+                cur_rendered = cand_anchor
+            elif include_guidance:
+                cand_anchor_ng = _render_subset([valid_rows[0]], False)
+                if len(cand_anchor_ng) <= max_chars:
+                    selected_idx.append(0)
+                    cur_rendered = cand_anchor_ng
+        for i in selected_idx:
+            selected_set.add(i)
+            st = str(valid_rows[i].get("stem") or "")
+            if st:
+                admitted_stems.add(st)
+            covered |= feats_list[i]
+
+        # 2. Greedily select remaining bundles by marginal gain per rendered char.
+        lam, mu = 0.25, 0.35
+        while selected_idx:
+            best_choice = None
+            cur_len = len(cur_rendered)
+            for idx, row in enumerate(valid_rows):
+                if idx in selected_set:
+                    continue
+                ctx_of = str(row.get("context_of") or "")
+                if ctx_of and ctx_of not in admitted_stems:
+                    continue
+                if anchor_score > 0.0 and scores[idx] < rel_floor and not ctx_of:
+                    continue
+                # Bundle conflict partners atomically when unselected and eligible.
+                bundle = [idx] + sorted(
+                    j for j in conflict_map.get(idx, ()) if j not in selected_set
+                )
+                trial = selected_idx + bundle
+                trial_rows = [valid_rows[i] for i in sorted(trial)]
+                rendered = _render_subset(trial_rows, include_guidance)
+                if len(rendered) > max_chars:
+                    continue
+                delta_chars = max(1, len(rendered) - cur_len)
+                bundle_feats: set[str] = set()
+                for bi in bundle:
+                    bundle_feats |= feats_list[bi]
+                delta_cov = len(bundle_feats - covered)
+                redundancy = max(
+                    (_jaccard(toks_list[idx], toks_list[si]) for si in selected_idx),
+                    default=0.0,
+                )
+                r_score = max(scores[bi] for bi in bundle)
+                if delta_cov == 0 and redundancy >= 0.75:
+                    continue
+                gain = (r_score + lam * delta_cov - mu * redundancy) / delta_chars
+                key = (gain, r_score, -idx)
+                if best_choice is None or key > best_choice[0]:
+                    best_choice = (key, bundle, rendered)
+            if best_choice is None:
+                break
+            _, chosen_bundle, cur_rendered = best_choice
+            for bi in chosen_bundle:
+                selected_idx.append(bi)
+                selected_set.add(bi)
+                st = str(valid_rows[bi].get("stem") or "")
+                if st:
+                    admitted_stems.add(st)
+                covered |= feats_list[bi]
+
+        if cur_rendered:
+            return cur_rendered
 
     # Admit strictly by relevance rank first, re-rendering rel_sess only over admitted hits
     # so lower-ranked chunks can never bloat an earlier session and evict a higher-ranked hit.

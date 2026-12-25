@@ -15,6 +15,7 @@ back to lexical token overlap over the cached note text (audit H5).
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -28,10 +29,12 @@ try:
     from . import memory_hook as m
     from . import evidence as _evidence
     from . import reranker_ce as _ce  # opt-in trained cross-encoder (lazy heavy deps)
+    from . import temporal as _temporal
 except ImportError:                 # run as a script, not as a package
     import memory_hook as m
     import evidence as _evidence
     import reranker_ce as _ce       # opt-in trained cross-encoder (lazy heavy deps)
+    import temporal as _temporal
 
 # Adaptive abstention lives in the core (memory_hook._low_confidence) so the CLI and the
 # SessionStart/per-prompt hook gate identically (DRY). CONFIDENT_SIM kept as the absolute-floor
@@ -254,11 +257,155 @@ def _resolve_two_pool(two_pool: bool | None) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _resolve_temporal_parse(temporal_parse: bool | None) -> bool:
+    if temporal_parse is not None:
+        return bool(temporal_parse)
+    return os.environ.get("NEVERTWICE_TEMPORAL_PARSE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_rare_bridge(rare_bridge: bool | None) -> bool:
+    if rare_bridge is not None:
+        return bool(rare_bridge)
+    return os.environ.get("NEVERTWICE_RARE_BRIDGE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _entity_tokens(text: str) -> set[str]:
+    return {w.lower() for w in re.findall(r"\b(?:[A-Z][A-Za-z0-9]*[A-Z0-9][A-Za-z0-9]*|[A-Z][a-z]{2,})\b", text or "")
+            if w.lower() not in {"the", "and", "for", "with", "this", "that", "what", "when", "where", "how"}}
+
+
+def _guarded_rare_bridge(
+    results: list[dict],
+    scoped_authoritative: list[tuple[str, dict]],
+    query: str,
+    *,
+    max_anchors: int = 3,
+    max_terms_per_anchor: int = 2,
+    max_additions: int = 2,
+) -> list[dict]:
+    """Guarded 1-hop rare-term bridge (D5): authoritative anchors only, df band, anti-drift."""
+    if not results or not scoped_authoritative:
+        return results
+    anchors = [h for h in results if not _evidence.is_hypothetical_entry(h)
+               and str(h.get("episode_role") or "") not in ("system", "tool_observation", "assistant")][:max_anchors]
+    if not anchors:
+        return results
+    qtok = {t for t in _query_tokens(query) if t}
+    q_ents = _entity_tokens(query)
+    present = {h.get("stem") for h in results if h.get("stem")}
+    doc_toks: dict[str, set[str]] = {}
+    df: dict[str, int] = {}
+    sess_ids: set[str] = set()
+    for s, r in scoped_authoritative:
+        body = _evidence.source_body(r)
+        toks = {t for t in _query_tokens(f"{r.get('title', '')} {body}") if len(t) >= 4 and not t.isdigit()}
+        doc_toks[s] = toks
+        for w in toks:
+            df[w] = df.get(w, 0) + 1
+        sk = _ep_sess_key(s)
+        sess_ids.add(sk or s)
+    df_max = max(2, int(0.02 * len(sess_ids)))
+    anchor_rare: list[tuple[dict, set[str], set[str]]] = []
+    for anc in anchors:
+        stem = str(anc.get("stem") or "")
+        atoks = doc_toks.get(stem) or {
+            t for t in _query_tokens(f"{anc.get('title', '')} {_evidence.source_body(anc)}")
+            if len(t) >= 4 and not t.isdigit()
+        }
+        rare = sorted(
+            (w for w in atoks if w not in qtok and 2 <= df.get(w, 0) <= df_max),
+            key=lambda w: (df.get(w, 0), w),
+        )[:max_terms_per_anchor]
+        if rare:
+            anchor_rare.append((anc, set(rare), _entity_tokens(_evidence.source_body(anc))))
+    if not anchor_rare:
+        return results
+
+    scored_candidates: list[tuple[float, str, dict]] = []
+    for s, r in scoped_authoritative:
+        if s in present:
+            continue
+        ctoks = doc_toks.get(s) or set()
+        cents = _entity_tokens(_evidence.source_body(r))
+        best_score = 0.0
+        for _anc, rare_set, a_ents in anchor_rare:
+            shared_rare = ctoks & rare_set
+            if not shared_rare:
+                continue
+            has_query_overlap = bool(qtok & ctoks)
+            has_entity_agreement = bool((q_ents & cents) or (a_ents & cents))
+            if not (has_query_overlap or has_entity_agreement):
+                continue  # anti-drift gate
+            sc = sum(1.0 / max(1, df.get(w, 1)) for w in shared_rare)
+            if sc > best_score:
+                best_score = sc
+        if best_score > 0.0:
+            scored_candidates.append((best_score, s, r))
+    if not scored_candidates:
+        return results
+    scored_candidates.sort(key=lambda item: (-item[0], item[1]))
+    added = [
+        {"score": round(sc, 3), "ntype": r.get("ntype"), "project": r.get("project"),
+         "title": r.get("title"), "stem": s, "description": r.get("desc", ""),
+         "prevention": r.get("prevention", ""), "low_confidence": True,
+         "via": "rare_bridge"}
+        for sc, s, r in scored_candidates[:max_additions]
+    ]
+    return list(results) + added
+
+
+def _apply_temporal_boost_and_endpoints(
+    hits: list[dict],
+    parsed_query: dict,
+    k: int,
+    meta_map: dict,
+) -> list[dict]:
+    """Apply soft additive temporal boost and preserve duration endpoints without dropping unknowns."""
+    if not hits:
+        return hits
+    scored = []
+    for idx, h in enumerate(hits):
+        stem = str(h.get("stem") or "")
+        stmt = _evidence._statement_date(h, meta_map.get(stem))
+        events = _temporal.extract_event_dates(h.get("description", ""), statement_day=stmt)
+        boost = _temporal.score_temporal_match(parsed_query, stmt, events)
+        new_h = dict(h)
+        if boost > 0.0:
+            new_h["score"] = round(float(h.get("score") or 0.0) + boost, 3)
+        eff_day = min(events) if events else stmt
+        max_day = max(events) if events else stmt
+        scored.append((new_h["score"], idx, new_h, eff_day, max_day))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    ordered = [t[2] for t in scored]
+    if not parsed_query.get("is_duration") or k < 2:
+        return ordered[:k]
+    dated = [(t[3], t[4], t[2]) for t in scored if t[3] is not None]
+    if len(dated) < 2:
+        return ordered[:k]
+    earliest = min(dated, key=lambda x: x[0])[2]
+    latest = max(dated, key=lambda x: x[1])[2]
+    if earliest["stem"] == latest["stem"]:
+        return ordered[:k]
+    top = ordered[:k]
+    top_stems = {h.get("stem") for h in top}
+    for ep in (earliest, latest):
+        if ep["stem"] not in top_stems:
+            for pos in range(len(top) - 1, -1, -1):
+                if top[pos].get("stem") not in {earliest["stem"], latest["stem"]}:
+                    top[pos] = ep
+                    top_stems.add(ep["stem"])
+                    break
+    return top
+
+
 def search_core(query: str, project: str | None = None, k: int = 10,
                 rerank: bool | None = None, xrerank: bool | None = None,
                 diversify: bool | None = None,
                 two_pool: bool | None = None,
-                expand_neighbors: bool | None = None):
+                expand_neighbors: bool | None = None,
+                temporal_parse: bool | None = None,
+                question_date: str | None = None,
+                rare_bridge: bool | None = None):
     """Rank memory notes for a query - calibrated score fusion of semantic (embedding
     cosine) and lexical (BM25), recurrence-boosted, with a pure-lexical fallback when the
     GPU/Ollama is busy. Returns (results, mode); results is a list of dicts. Shared by the
@@ -292,9 +439,13 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     project = m.slug_project(project) if project else None
     use_two_pool = _resolve_two_pool(two_pool)
     use_expand = _resolve_expand_neighbors(expand_neighbors)
+    use_temporal = _resolve_temporal_parse(temporal_parse)
+    use_bridge = _resolve_rare_bridge(rare_bridge)
+    parsed_tq = _temporal.parse_temporal_query(query, question_date=question_date) if use_temporal else None
     scoped = [(s, r) for s, r in m.load_embed_cache().items()
               if isinstance(r, dict) and (not project or r.get("project") == project)]
     non_src = [(s, r) for s, r in scoped if not s.startswith("episode-src-")]
+    authoritative_scoped = [(s, r) for s, r in non_src if not _evidence.is_hypothetical_entry(r)]
     assistant_only_store = bool(non_src) and all(
         _evidence.is_hypothetical_entry(row) for _, row in non_src)
     assistant_allowed = _evidence.allows_assistant_evidence(query)
@@ -309,6 +460,10 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     ctx_cache = dict(scoped) if assistant_candidates else cache
 
     def with_context(hits):
+        if use_temporal and parsed_tq is not None:
+            hits = _apply_temporal_boost_and_endpoints(hits, parsed_tq, max(k, len(hits)), ctx_cache)
+        if use_bridge:
+            hits = _guarded_rare_bridge(hits, authoritative_scoped, query)
         return m._complete_episode_context(
             hits, query, project, k, candidates=ctx_cache,
             allow_assistant_fallback=assistant_only_store,
@@ -355,7 +510,10 @@ def search_core(query: str, project: str | None = None, k: int = 10,
         # answer - the FTS5 index covers text-only notes (#32), so a no-embedder user
         # gets recall, not silence. Only fall through to the embed-rebuild hint when
         # lexical also finds nothing.
-        lex = _lexical_only(query, project, k, cache, excluded_count=excluded_count)
+        lex_k = max(k, 12) if (use_temporal and parsed_tq and parsed_tq.get("is_duration")) else k
+        lex = _lexical_only(query, project, lex_k, cache, excluded_count=excluded_count)
+        if use_temporal and parsed_tq is not None and lex:
+            lex = _apply_temporal_boost_and_endpoints(lex, parsed_tq, k, ctx_cache)
         if assistant_candidates:
             merged_lex = _merge_assistant_pool(m.pair_siblings(lex, attach=True) if lex else [], None)
             if merged_lex:

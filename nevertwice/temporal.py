@@ -26,6 +26,7 @@ Standard library only (`re`, `datetime`): imported lazily through `_sibling("tem
 """
 from __future__ import annotations
 
+import calendar
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -34,6 +35,9 @@ __all__ = [
     "parse_timestamp",
     "normalize_iso_day",
     "normalize_iso_timestamp",
+    "parse_temporal_query",
+    "extract_event_dates",
+    "score_temporal_match",
     "resolve_relative_dates",
     "stamp_date_anchor",
 ]
@@ -294,3 +298,192 @@ def stamp_date_anchor(desc: str, anchor_date: str | None) -> str:
     if tag in desc:
         return desc
     return f"{desc.rstrip()} {tag}" if desc.strip() else tag
+
+
+_DURATION_QUERY_RE = re.compile(
+    r"\b(?:how\s+many\s+(?:days|weeks|months|years)|how\s+long|between\b.*\band\b|"
+    r"chronolog\w*|first\b.*\blast|since\b|сколько\s+(?:дней|недель|месяцев|лет)|"
+    r"как\s+долго|между\b.*\bи\b)\b",
+    re.I,
+)
+_RELATIVE_CUE_RE = re.compile(
+    r"\b(?:(?:day\s+before\s+)?yesterday|(?:day\s+after\s+)?tomorrow|"
+    r"\d+\s+(?:day|days|week|weeks|year|years)\s+ago|"
+    r"(?:last|next)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month|year))\b",
+    re.I,
+)
+_BETWEEN_RE = re.compile(r"\bbetween\s+([A-Za-z0-9,/\-\s]+?)\s+and\s+([A-Za-z0-9,/\-\s]+?)(?=[?.!,;]|$|\s+(?:for|in|when|did|was|were|that)\b)", re.I)
+_BEFORE_RE = re.compile(r"\bbefore\s+(\d{4}[-/]\d{2}[-/]\d{2}|[A-Za-z]+-\d{1,2}-\d{4})\b", re.I)
+_AFTER_RE = re.compile(r"\bafter\s+(\d{4}[-/]\d{2}[-/]\d{2}|[A-Za-z]+-\d{1,2}-\d{4})\b", re.I)
+_MONTH_YEAR_RE = re.compile(
+    r"\b(?:in\s+)?(" + "|".join(MONTH_NAMES) + r")\s+(\d{4})\b",
+    re.I,
+)
+_ISO_DAY_TOKEN_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_BRACKET_DAY_RE = re.compile(r"\[(\d{4}-\d{2}-\d{2})\]")
+_YEAR_IN_QUERY_RE = re.compile(r"\bin\s+((?:19|20)\d{2})\b", re.I)
+_DMY_MONTH_RE = re.compile(
+    r"\b(\d{1,2})\s+(" + "|".join(MONTH_NAMES) + r"),?\s+(\d{4})\b",
+    re.I,
+)
+_MDY_MONTH_RE = re.compile(
+    r"\b(" + "|".join(MONTH_NAMES) + r")\s+(\d{1,2}),?\s+(\d{4})\b",
+    re.I,
+)
+
+
+def _month_range(year: int, month: int) -> tuple[str, str]:
+    last = calendar.monthrange(year, month)[1]
+    return (f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last:02d}")
+
+
+def parse_temporal_query(query: str | None, question_date: str | None = None) -> dict:
+    """Parse explicit and anchor-relative temporal constraints from a query (D4).
+
+    Pure stdlib, zero LLM. Never fabricates today's date when ``question_date`` is
+    omitted, invalid, or ambiguous.
+    """
+    text = (query or "").strip()
+    anchor_day = normalize_iso_day(question_date) if question_date else None
+    is_duration = bool(_DURATION_QUERY_RE.search(text))
+    ranges: list[tuple[str, str]] = []
+    target_days: list[str] = []
+    has_relative = bool(_RELATIVE_CUE_RE.search(text))
+    unresolved_relative = has_relative and anchor_day is None
+
+    for raw_day in _ISO_DAY_TOKEN_RE.findall(text):
+        day = normalize_iso_day(raw_day)
+        if day and day not in target_days:
+            target_days.append(day)
+
+    for m_bet in _BETWEEN_RE.finditer(text):
+        d1 = normalize_iso_day(m_bet.group(1).strip())
+        d2 = normalize_iso_day(m_bet.group(2).strip())
+        if d1 and d2:
+            pair = (min(d1, d2), max(d1, d2))
+            if pair not in ranges:
+                ranges.append(pair)
+
+    for m_bef in _BEFORE_RE.finditer(text):
+        dt = parse_timestamp(m_bef.group(1))
+        if dt is not None and dt.date().toordinal() > 1:
+            ranges.append(("0001-01-01", (dt.date() - timedelta(days=1)).isoformat()))
+
+    for m_aft in _AFTER_RE.finditer(text):
+        dt = parse_timestamp(m_aft.group(1))
+        if dt is not None and dt.date().year < 9999:
+            ranges.append(((dt.date() + timedelta(days=1)).isoformat(), "9999-12-31"))
+
+    for m_my in _MONTH_YEAR_RE.finditer(text):
+        mo = _MONTH_NUM.get(m_my.group(1).lower())
+        yr = int(m_my.group(2))
+        if mo:
+            pair = _month_range(yr, mo)
+            if pair not in ranges:
+                ranges.append(pair)
+
+    for m_yr in _YEAR_IN_QUERY_RE.finditer(text):
+        yr = int(m_yr.group(1))
+        pair = (f"{yr:04d}-01-01", f"{yr:04d}-12-31")
+        if pair not in ranges:
+            ranges.append(pair)
+
+    if anchor_day is not None:
+        base = datetime.strptime(anchor_day, "%Y-%m-%d").date()
+        resolved = resolve_relative_dates(text, anchor_day)
+        for day in _BRACKET_DAY_RE.findall(resolved):
+            if day not in target_days:
+                target_days.append(day)
+        if re.search(r"\blast\s+month\b", text, re.I):
+            yr, mo = (base.year - 1, 12) if base.month == 1 else (base.year, base.month - 1)
+            pair = _month_range(yr, mo)
+            if pair not in ranges:
+                ranges.append(pair)
+        if re.search(r"\bnext\s+month\b", text, re.I):
+            yr, mo = (base.year + 1, 1) if base.month == 12 else (base.year, base.month + 1)
+            pair = _month_range(yr, mo)
+            if pair not in ranges:
+                ranges.append(pair)
+        if re.search(r"\blast\s+week\b", text, re.I):
+            pair = ((base - timedelta(days=7)).isoformat(), (base - timedelta(days=1)).isoformat())
+            if pair not in ranges:
+                ranges.append(pair)
+        if re.search(r"\blast\s+year\b", text, re.I):
+            yr = base.year - 1
+            pair = (f"{yr:04d}-01-01", f"{yr:04d}-12-31")
+            if pair not in ranges:
+                ranges.append(pair)
+        for m_ya in _YEARS_AGO_RE.finditer(text):
+            yr = base.year - int(m_ya.group(1))
+            if 1 <= yr <= 9999:
+                pair = (f"{yr:04d}-01-01", f"{yr:04d}-12-31")
+                if pair not in ranges:
+                    ranges.append(pair)
+
+    return {
+        "anchor_day": anchor_day,
+        "is_duration": is_duration,
+        "ranges": ranges,
+        "target_days": target_days,
+        "unresolved_relative": unresolved_relative,
+    }
+
+
+def extract_event_dates(text: str | None, statement_day: str | None = None) -> set[str]:
+    """Extract event dates referenced inside text, kept separate from ``statement_day``."""
+    raw = str(text or "")
+    out: set[str] = set()
+    # Strip generated outer [Date: ...] frame before scanning event prose.
+    prose = re.sub(r"\A\[Date: [^\]\r\n]+\]\s*(?:\[Assistant context[^\]\r\n]*\]\s*)?", "", raw.lstrip())
+    for cand in _ISO_DAY_TOKEN_RE.findall(prose):
+        day = normalize_iso_day(cand)
+        if day:
+            out.add(day)
+    for m_dmy in _DMY_MONTH_RE.finditer(prose):
+        mo = _MONTH_NUM.get(m_dmy.group(2).lower())
+        if mo:
+            try:
+                out.add(datetime(int(m_dmy.group(3)), mo, int(m_dmy.group(1))).date().isoformat())
+            except ValueError:
+                pass
+    for m_mdy in _MDY_MONTH_RE.finditer(prose):
+        mo = _MONTH_NUM.get(m_mdy.group(1).lower())
+        if mo:
+            try:
+                out.add(datetime(int(m_mdy.group(3)), mo, int(m_mdy.group(2))).date().isoformat())
+            except ValueError:
+                pass
+    norm_stmt = normalize_iso_day(statement_day) if statement_day else None
+    if norm_stmt is not None:
+        resolved = resolve_relative_dates(prose, norm_stmt)
+        for day in _BRACKET_DAY_RE.findall(resolved):
+            out.add(day)
+    return out
+
+
+def score_temporal_match(
+    parsed_query: dict | None,
+    statement_day: str | None,
+    event_days: set[str] | None,
+) -> float:
+    """Soft additive boost (0.0..0.15) for matching dates/intervals; never penalizes unknown."""
+    if not isinstance(parsed_query, dict):
+        return 0.0
+    ranges = parsed_query.get("ranges") or ()
+    target_days = set(parsed_query.get("target_days") or ())
+    if not ranges and not target_days:
+        return 0.0
+    stmt = normalize_iso_day(statement_day) if statement_day else None
+    events = {d for d in (event_days or ()) if normalize_iso_day(d)}
+
+    def _matches(day: str) -> bool:
+        if day in target_days:
+            return True
+        return any(lo <= day <= hi for lo, hi in ranges)
+
+    boost = 0.0
+    if any(_matches(d) for d in events):
+        boost = 0.12
+    if stmt is not None and _matches(stmt):
+        boost = max(boost, 0.08)
+    return min(0.15, boost)
