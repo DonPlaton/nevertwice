@@ -462,10 +462,10 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     def with_context(hits):
         if use_bridge:
             hits = _guarded_rare_bridge(hits, authoritative_scoped, query)
+        extra = {"expand_neighbors": True} if use_expand else {}
         return m._complete_episode_context(
             hits, query, project, k, candidates=ctx_cache,
-            allow_assistant_fallback=assistant_only_store,
-            expand_neighbors=use_expand)
+            allow_assistant_fallback=assistant_only_store, **extra)
 
     def _merge_assistant_pool(factual_hits: list[dict], qvec_for_pool) -> list[dict]:
         if not assistant_candidates:

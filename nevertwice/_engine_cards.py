@@ -903,7 +903,7 @@ def capture_backend_available() -> bool:
     return llm_available()
 
 
-_CONVERSATION_FROM_RE = re.compile(r"^\s*Conversation from\s+([^\r\n]+?)\s*$", re.I | re.M)
+_CONVERSATION_FROM_RE = _lazy_re(r"^\s*Conversation from\s+([^\r\n]+?)\s*$", re.I | re.M)
 
 
 def _resolve_episode_day(dt, body: str, episodic_mod) -> tuple[str, bool]:

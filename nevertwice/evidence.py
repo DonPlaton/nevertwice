@@ -114,11 +114,13 @@ _ASSISTANT_FRAME_RE = re.compile(
 )
 
 
-def format_assistant_frame(text: str, *, tag: str = ASSISTANT_COMPACT_TAG) -> str:
+def format_assistant_frame(text: str, *, tag: str | None = None) -> str:
     """Normalize only the generated outer assistant frame for derived views.
 
     Leaves quoted body markers and speaker-framed user turns untouched.
     """
+    if tag is None:
+        tag = ASSISTANT_COMPACT_TAG
     return _ASSISTANT_FRAME_RE.sub(lambda match: match.group(1) + tag, text, count=1)
 
 

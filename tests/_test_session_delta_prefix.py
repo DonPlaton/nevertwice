@@ -224,4 +224,5 @@ class SessionDeltaStaticPrefixTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    _res = unittest.main(exit=False)
+    sys.exit(0 if _res.result.wasSuccessful() else 1)

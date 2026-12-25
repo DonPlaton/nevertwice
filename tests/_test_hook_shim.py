@@ -759,6 +759,12 @@ ALLOWLIST: dict[str, str] = {
     "NEVERTWICE_TRACK_ANY_PROJECT": "a boolean flag string",
     "NEVERTWICE_XRERANK": "a boolean flag string (turn the cross-encoder reranker on/off)",
     "NEVERTWICE_XRERANK_MAXLEN": "an integer token-length cap, not a path",
+    "NEVERTWICE_XRERANK_DEVICE": "a torch device selector string (auto, cpu, cuda[:N]), not a path",
+    "NEVERTWICE_ADAPTIVE_EXPAND": "a boolean/auto flag string controlling verified neighbor expansion",
+    "NEVERTWICE_TWO_POOL": "a boolean flag string toggling separate assistant candidate pool ranking",
+    "NEVERTWICE_MARGINAL_PACK": "a boolean flag string toggling greedy marginal-gain evidence packing",
+    "NEVERTWICE_TEMPORAL_PARSE": "a boolean flag string toggling read-time temporal query parsing",
+    "NEVERTWICE_RARE_BRIDGE": "a boolean flag string toggling guarded 1-hop rare-term bridge expansion",
     "NEVERTWICE_DOTENV": "a mode switch ('explicit' = read only NEVERTWICE_ENV_FILE), not a path; sandbox_guard.isolate() sets it",
     "NEVERTWICE_EXTRACT_MODE": "a mode-selector string (code/all/auto/episodic/code-episodic), not a path",
     "NEVERTWICE_COVERAGE_GATE": "a mode-selector string (entities/strict/off) for the entity/file-coverage abstention gate",
@@ -916,7 +922,12 @@ def test_walled_covers_or_allowlists_every_env_name_in_the_package() -> None:
                        # V1.1 (2026-12): entity/file-coverage abstention gate mode
                        "NEVERTWICE_COVERAGE_GATE",
                        # V2/V3.1 (2026-12): session diversify switch + OpenCode discovery roots
-                       "NEVERTWICE_SESSION_DIVERSIFY", "NEVERTWICE_OPENCODE_HOME", "XDG_DATA_HOME"}
+                       "NEVERTWICE_SESSION_DIVERSIFY", "NEVERTWICE_OPENCODE_HOME", "XDG_DATA_HOME",
+                       # V5 (2026-12): CE device/timeout/idle + toggleable A3/A5 retrieval switches
+                       "NEVERTWICE_XRERANK_DEVICE", "NEVERTWICE_XRERANK_TIMEOUT_S",
+                       "NEVERTWICE_XRERANK_IDLE_S", "NEVERTWICE_ADAPTIVE_EXPAND",
+                       "NEVERTWICE_TWO_POOL", "NEVERTWICE_MARGINAL_PACK",
+                       "NEVERTWICE_TEMPORAL_PARSE", "NEVERTWICE_RARE_BRIDGE"}
     expected_total = 168 - len(expected_lost) + len(expected_gained)
     check(f"this scanner finds {len(all_names)} names - every difference from the auditor's "
           f"168 named above: {len(expected_gained)} gained, {len(expected_lost)} lost "

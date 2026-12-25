@@ -610,4 +610,5 @@ class ResidentRerankerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    _res = unittest.main(verbosity=2, exit=False)
+    sys.exit(0 if _res.result.wasSuccessful() else 1)

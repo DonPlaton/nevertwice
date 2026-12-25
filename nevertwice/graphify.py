@@ -127,7 +127,9 @@ _RS_TEST_FILE_RE = re.compile(r"_test\.rs$", re.IGNORECASE)
 _TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__"})
 
 
-def _compact_sig(text: str, limit: int = _MAX_SIG_CHARS) -> str:
+def _compact_sig(text: str, limit: int | None = None) -> str:
+    if limit is None:
+        limit = _MAX_SIG_CHARS
     s = _WS_RE.sub(" ", (text or "").strip())
     if len(s) <= limit:
         return s
