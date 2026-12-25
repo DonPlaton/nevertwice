@@ -7,6 +7,7 @@ persistence is enabled.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,9 @@ __all__ = [
     "extract_hit_anchors",
     "filter_by_coverage",
     "format_compact_coding_pack",
+    "build_static_prefix",
+    "hash_static_prefix",
+    "split_coding_injection",
     "SessionDeltaLedger",
 ]
 
@@ -399,6 +403,145 @@ def format_compact_coding_pack(
     return "\n".join(lines), admitted
 
 
+def _cap_lines(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    used = 0
+    for ln in lines:
+        add = len(ln) + (1 if out else 0)
+        if used + add > max_chars:
+            if not out:
+                return ln[:max_chars]
+            break
+        out.append(ln)
+        used += add
+    return "\n".join(out)
+
+
+def _normalize_static_block(text: str) -> str:
+    if not text:
+        return ""
+    norm = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in norm.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def hash_static_prefix(text: str) -> str:
+    """Return SHA-256 hex digest of a static prefix (empty string if empty)."""
+    if not text:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def build_static_prefix(
+    ast_map: str = "",
+    repo_rules: str = "",
+    *,
+    max_chars: int = 800,
+) -> str:
+    """Build a deterministic, byte-identical static prefix for KV prefix caching (TRIZ X2).
+
+    Contains only stable repo rules and the AST neighborhood map (no timestamps,
+    turn numbers, session IDs, or ephemeral retrieval hits). Strictly capped at
+    ``max_chars``.
+    """
+    if max_chars <= 0:
+        return ""
+    norm_rules = _normalize_static_block(repo_rules)
+    norm_ast = _normalize_static_block(ast_map)
+    if not norm_rules and not norm_ast:
+        return ""
+    sections = ["[Static context]"]
+    if norm_rules:
+        sections.append("Rules:\n" + norm_rules)
+    if norm_ast:
+        sections.append(norm_ast)
+    return _cap_lines("\n".join(sections), max_chars)
+
+
+def split_coding_injection(
+    hits: list[dict],
+    *,
+    ledger: SessionDeltaLedger | None = None,
+    ast_map: str = "",
+    repo_rules: str = "",
+    static_max_chars: int = 700,
+    delta_max_chars: int = 500,
+    total_max_chars: int | None = None,
+) -> dict:
+    """Split coding injection into a cache-stable static prefix + compact dynamic delta.
+
+    - ``static_prefix`` is byte-identical across turns whenever ``ast_map`` and
+      ``repo_rules`` are unchanged (TRIZ X2 KV prefix caching).
+    - ``static_to_send`` is non-empty only on first emission or when the static
+      prefix hash changes relative to ``ledger``.
+    - ``dynamic_delta`` carries only unseen ``code-episodic`` bugs/fixes/delta
+      entries, strictly capped, and marks only admitted stems delivered.
+    """
+    eff_static_cap = max(0, int(static_max_chars))
+    eff_delta_cap = max(0, int(delta_max_chars))
+    if total_max_chars is not None:
+        total_cap = max(0, int(total_max_chars))
+        eff_static_cap = min(eff_static_cap, total_cap)
+    else:
+        total_cap = None
+
+    static_prefix = build_static_prefix(ast_map, repo_rules, max_chars=eff_static_cap)
+    static_hash = hash_static_prefix(static_prefix)
+
+    if ledger is None:
+        static_changed = bool(static_prefix)
+    else:
+        static_changed = ledger.record_static_prefix(static_hash) if static_hash else False
+
+    if total_cap is not None:
+        sep_cost = 2 if static_prefix else 0
+        rem = max(0, total_cap - len(static_prefix) - sep_cost)
+        eff_delta_cap = min(eff_delta_cap, rem)
+
+    if ledger is not None:
+        unseen, skipped_seen = ledger.filter_unseen(hits or [])
+    else:
+        unseen, skipped_seen = list(hits or []), 0
+
+    delta_text, admitted = format_compact_coding_pack(
+        unseen, max_chars=eff_delta_cap, is_prefix=False,
+    )
+    delivered_stems: list[str] = []
+    if delta_text and admitted:
+        delivered_stems = [str(h["stem"]) for h in admitted if h.get("stem")]
+        if ledger is not None and delivered_stems:
+            ledger.mark_delivered(delivered_stems, bump_turn=True)
+
+    if static_prefix and delta_text:
+        combined = f"{static_prefix}\n\n{delta_text}"
+    else:
+        combined = static_prefix or delta_text
+    if total_cap is not None and len(combined) > total_cap:
+        combined = _cap_lines(combined, total_cap)
+
+    return {
+        "static_prefix": static_prefix,
+        "static_prefix_hash": static_hash,
+        "static_changed": static_changed,
+        "static_to_send": static_prefix if static_changed else "",
+        "dynamic_delta": delta_text,
+        "combined": combined,
+        "delivered_stems": delivered_stems,
+        "admitted_hits": admitted,
+        "skipped_seen": skipped_seen,
+        "chars": len(combined),
+    }
+
+
 class SessionDeltaLedger:
     """Tracks delivered memory stems per session (optionally persisted atomically)."""
 
@@ -410,6 +553,7 @@ class SessionDeltaLedger:
         self.skipped_duplicates: int = 0
         self.abstained_turns: int = 0
         self.prefix_emitted: bool = False
+        self.static_prefix_hash: str = ""
         if self.state_path is not None:
             self._load()
 
@@ -425,6 +569,9 @@ class SessionDeltaLedger:
                     self.turns = max(0, int(data.get("count", 0) or 0))
                 except (TypeError, ValueError):
                     self.turns = 0
+                sph = data.get("static_prefix_hash")
+                if isinstance(sph, str):
+                    self.static_prefix_hash = sph
                 self.prefix_emitted = bool(self.delivered_stems)
         except (OSError, ValueError, TypeError):
             pass
@@ -437,7 +584,9 @@ class SessionDeltaLedger:
         )
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"injected": sorted(self.delivered_stems), "count": self.turns}
+            payload: dict = {"injected": sorted(self.delivered_stems), "count": self.turns}
+            if self.static_prefix_hash:
+                payload["static_prefix_hash"] = self.static_prefix_hash
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8", newline="\n")
             for attempt in range(4):
                 try:
@@ -452,6 +601,15 @@ class SessionDeltaLedger:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def record_static_prefix(self, prefix_hash: str) -> bool:
+        """Record ``prefix_hash`` and return True iff it changed since last emission."""
+        h = str(prefix_hash or "")
+        if h == self.static_prefix_hash:
+            return False
+        self.static_prefix_hash = h
+        self._save()
+        return True
 
     def filter_unseen(self, hits: list[dict]) -> tuple[list[dict], int]:
         unseen: list[dict] = []
@@ -481,6 +639,7 @@ class SessionDeltaLedger:
         self.skipped_duplicates = 0
         self.abstained_turns = 0
         self.prefix_emitted = False
+        self.static_prefix_hash = ""
         if self.state_path is not None:
             try:
                 self.state_path.unlink(missing_ok=True)
@@ -495,4 +654,5 @@ class SessionDeltaLedger:
             "skipped_duplicates": self.skipped_duplicates,
             "abstained_turns": self.abstained_turns,
             "prefix_emitted": self.prefix_emitted,
+            "static_prefix_hash": self.static_prefix_hash,
         }

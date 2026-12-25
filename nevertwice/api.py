@@ -915,3 +915,69 @@ def session_recall(
         "is_prefix": is_prefix,
         "chars": len(text),
     }
+
+
+def coding_session_recall(
+    query: str,
+    project: str | None = None,
+    *,
+    session_id: str | None = None,
+    ledger=None,
+    ast_map: str = "",
+    repo_rules: str = "",
+    k: int = 5,
+    static_max_chars: int = 700,
+    delta_max_chars: int = 500,
+    total_max_chars: int | None = 1200,
+    coverage_gate: bool | str = True,
+    persist: bool = False,
+    rerank: bool = False,
+    xrerank: bool | None = None,
+) -> dict:
+    """TRIZ X2 coding recall: cache-stable static prefix + compact dynamic episodic delta.
+
+    Leaves `api.recall()` and `api.session_recall()` unchanged. Returns the dict
+    from `session_delta.split_coding_injection(...)` plus `abstained`/`reason`.
+    """
+    if ledger is None:
+        ledger = session_ledger(session_id or "default", persist=persist)
+    kept: list[dict] = []
+    skipped_seen = 0
+    reason = "empty_query"
+    if query and query.strip():
+        fetch_k = max(1, int(k)) + len(ledger.delivered_stems)
+        raw_hits = recall(
+            query, project=project, k=fetch_k, rerank=rerank, xrerank=xrerank,
+        )
+        if not raw_hits:
+            reason = "no_hits"
+        else:
+            unseen, skipped_seen = ledger.filter_unseen(raw_hits)
+            if not unseen:
+                reason = "all_seen"
+            else:
+                covered, _ = _session_delta.filter_by_coverage(
+                    query, unseen, mode=coverage_gate
+                )
+                if not covered:
+                    reason = "coverage_abstain"
+                else:
+                    kept = covered[:max(1, int(k))]
+                    reason = "ok"
+    res = _session_delta.split_coding_injection(
+        kept,
+        ledger=ledger,
+        ast_map=ast_map,
+        repo_rules=repo_rules,
+        static_max_chars=static_max_chars,
+        delta_max_chars=delta_max_chars,
+        total_max_chars=total_max_chars,
+    )
+    res["skipped_seen"] = skipped_seen + int(res.get("skipped_seen") or 0)
+    if not res["dynamic_delta"] and reason == "ok":
+        reason = "budget_abstain"
+    if not res["dynamic_delta"]:
+        ledger.abstained_turns += 1
+    res["abstained"] = not bool(res["dynamic_delta"])
+    res["reason"] = reason if not res["dynamic_delta"] else "ok"
+    return res
