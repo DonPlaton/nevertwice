@@ -248,25 +248,26 @@ def _resolve_expand_neighbors(expand_neighbors: bool | None) -> bool:
 def _resolve_two_pool(two_pool: bool | None) -> bool:
     """Resolve two-pool assistant retrieval (A3.3).
 
-    Explicit ``two_pool`` wins; else ``NEVERTWICE_TWO_POOL`` (1/0). Default ``False``
-    until enabled for dev ablation or production promotion.
+    Explicit ``two_pool`` wins; else ``NEVERTWICE_TWO_POOL`` (1/0). Default ``True``
+    after passing Gate A3 (``ssa: 1/6 -> 6/6``, ``+8.0 pp`` vs ``B0``, ``0`` D11
+    regressions); set ``NEVERTWICE_TWO_POOL=0`` to opt out.
     """
     if two_pool is not None:
         return bool(two_pool)
-    raw = os.environ.get("NEVERTWICE_TWO_POOL", "0").strip().lower()
+    raw = os.environ.get("NEVERTWICE_TWO_POOL", "1").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
 def _resolve_temporal_parse(temporal_parse: bool | None) -> bool:
     if temporal_parse is not None:
         return bool(temporal_parse)
-    return os.environ.get("NEVERTWICE_TEMPORAL_PARSE", "0").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get("NEVERTWICE_TEMPORAL_PARSE", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _resolve_rare_bridge(rare_bridge: bool | None) -> bool:
     if rare_bridge is not None:
         return bool(rare_bridge)
-    return os.environ.get("NEVERTWICE_RARE_BRIDGE", "0").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get("NEVERTWICE_RARE_BRIDGE", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _entity_tokens(text: str) -> set[str]:
