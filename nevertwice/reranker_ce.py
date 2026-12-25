@@ -21,10 +21,20 @@ linear in the pool at 2.45-2.56 ms a passage on the GPU. Model load is ~9.1 s on
 ~6.7 s on the CPU, so a process that lives for one query cannot use this at all regardless of
 device: the reranker needs a resident process AND a GPU, which is an architecture and not a
 setting.
+
+`ResidentReranker` keeps the loaded model alive across queries inside a single-flight,
+thread-safe worker with lazy startup, bounded request timeout, idle auto-unload, explicit
+`close()` / `atexit` shutdown, and deterministic fallback accounting.
 """
+import atexit
+import concurrent.futures
 import importlib.util
+import math
 import os
+import re
 import sys
+import threading
+import time
 from pathlib import Path
 
 MODEL = os.environ.get("NEVERTWICE_XRERANK_MODEL", "BAAI/bge-reranker-v2-m3")
@@ -32,12 +42,62 @@ try:                                     # optional module stays standalone; deg
     MAX_LEN = int(os.environ.get("NEVERTWICE_XRERANK_MAXLEN", "") or 512)
 except ValueError:
     MAX_LEN = 512
-_state = {"last_fallback": False}
+
+
+def _parse_float_env(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < minimum:
+        return default
+    return val
+
+
+DEFAULT_REQUEST_TIMEOUT_S = _parse_float_env("NEVERTWICE_XRERANK_TIMEOUT_S", 30.0, minimum=0.001)
+DEFAULT_IDLE_TIMEOUT_S = _parse_float_env("NEVERTWICE_XRERANK_IDLE_S", 300.0, minimum=0.0)
+_CUDA_DEVICE_RE = re.compile(r"^cuda(?::\d+)?$")
+
+_state: dict = {
+    "last_fallback": False,
+    "last_error": None,
+    "fallback_count": 0,
+}
 
 
 def last_fallback() -> bool:
     """True when the most recent ``reorder()`` degraded to input order without scoring."""
     return bool(_state.get("last_fallback", False))
+
+
+def last_error() -> str | None:
+    """Error string from the most recent fallback ``reorder()``, or None when healthy."""
+    return _state.get("last_error")
+
+
+def fallback_count() -> int:
+    """Cumulative count of ``reorder()`` fallbacks in this process."""
+    return int(_state.get("fallback_count", 0))
+
+
+def _record_fallback(exc_or_msg: BaseException | str) -> None:
+    msg = (f"{type(exc_or_msg).__name__}: {exc_or_msg}"
+           if isinstance(exc_or_msg, BaseException) else str(exc_or_msg))
+    _state["last_fallback"] = True
+    _state["last_error"] = msg
+    _state["fallback_count"] = int(_state.get("fallback_count", 0)) + 1
+    try:
+        sys.stderr.write(f"[nevertwice] cross-encoder fallback: {msg}\n")
+    except Exception:                    # noqa: BLE001 - stderr failure must not break recall
+        pass
+
+
+def _clear_state_bundle() -> None:
+    for key in ("tok", "model", "dev", "torch", "_config"):
+        _state.pop(key, None)
 
 
 def _model_cached() -> bool:
@@ -94,6 +154,37 @@ def _torch_has_gpu_build() -> bool:
         return False
 
 
+def _requested_device(device: str | None = None) -> str:
+    raw = os.environ.get("NEVERTWICE_XRERANK_DEVICE", "auto") if device is None else device
+    norm = str(raw).strip().lower()
+    if not norm:
+        return "auto"
+    if norm in ("auto", "cpu") or _CUDA_DEVICE_RE.match(norm):
+        return norm
+    raise ValueError(f"Unsupported cross-encoder device: {raw!r} (expected 'auto', 'cpu', or 'cuda[:N]')")
+
+
+def _resolve_device(device: str | None = None, *, cuda_available: bool | None = None) -> str:
+    """Resolve requested CE device ('auto', 'cpu', 'cuda', 'cuda:N').
+
+    Explicit 'cuda'/'cuda:N' fails visibly when CUDA is unavailable rather than silently
+    degrading to ~8.9 s CPU scoring.
+    """
+    req = _requested_device(device)
+    if req == "cpu":
+        return "cpu"
+    if cuda_available is None:
+        import torch
+        cuda_available = bool(torch.cuda.is_available())
+    if req == "auto":
+        return "cuda" if cuda_available else "cpu"
+    if not cuda_available:
+        raise RuntimeError(
+            f"CUDA device {req!r} requested for cross-encoder reranker, "
+            "but torch.cuda.is_available() is False"
+        )
+    return req
+
 
 def enabled() -> bool:
     """Resolve the switch: an explicit NEVERTWICE_XRERANK=1/0 always wins. Unset (or
@@ -139,20 +230,60 @@ def available() -> bool:
         return False
 
 
-def _load():
-    if "model" in _state:
+def _score_with_bundle(bundle: dict, query: str, passages, batch_size: int = 16,
+                       max_len: int | None = None) -> list[float]:
+    tok, model, dev, torch = bundle["tok"], bundle["model"], bundle["dev"], bundle["torch"]
+    eff_max_len = MAX_LEN if max_len is None else max_len
+    out: list[float] = []
+    with torch.no_grad():
+        for i in range(0, len(passages), batch_size):
+            chunk = passages[i:i + batch_size]
+            inp = tok([[query, p] for p in chunk], padding=True, truncation=True,
+                      max_length=eff_max_len, return_tensors="pt").to(dev)
+            out.extend(model(**inp).logits.view(-1).float().tolist())
+    return out
+
+
+def _release_bundle(bundle: dict | None, executor: concurrent.futures.ThreadPoolExecutor | None,
+                    *, wait_executor: bool) -> None:
+    if executor is not None:
+        try:
+            executor.shutdown(wait=wait_executor, cancel_futures=True)
+        except Exception:                # noqa: BLE001
+            pass
+    if wait_executor and isinstance(bundle, dict):
+        dev = str(bundle.get("dev") or "")
+        torch_mod = bundle.get("torch")
+        if dev.startswith("cuda") and torch_mod is not None:
+            try:
+                cuda = getattr(torch_mod, "cuda", None)
+                if cuda is not None and hasattr(cuda, "empty_cache"):
+                    cuda.empty_cache()
+            except Exception:            # noqa: BLE001
+                pass
+
+
+def _load(model_name: str | None = None, device: str | None = None, max_len: int | None = None):
+    target_model = MODEL if model_name is None else model_name
+    target_max_len = MAX_LEN if max_len is None else max_len
+    req_dev = _requested_device(device)
+    cfg = (target_model, target_max_len, req_dev)
+    if "model" in _state and _state.get("_config") == cfg:
         return _state
+    if "model" in _state:
+        _clear_state_bundle()
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(MODEL)
-    use_cuda = torch.cuda.is_available()
+    dev = _resolve_device(req_dev, cuda_available=bool(torch.cuda.is_available()))
+    tok = AutoTokenizer.from_pretrained(target_model)
+    use_cuda = dev.startswith("cuda")
     dtype = torch.float16 if use_cuda else torch.float32
     try:                                     # transformers >=5 renamed torch_dtype → dtype
-        model = AutoModelForSequenceClassification.from_pretrained(MODEL, dtype=dtype)
+        model = AutoModelForSequenceClassification.from_pretrained(target_model, dtype=dtype)
     except TypeError:
-        model = AutoModelForSequenceClassification.from_pretrained(MODEL, torch_dtype=dtype)
-    model = model.to("cuda" if use_cuda else "cpu").eval()
-    _state.update(tok=tok, model=model, dev="cuda" if use_cuda else "cpu", torch=torch)
+        model = AutoModelForSequenceClassification.from_pretrained(target_model, torch_dtype=dtype)
+    model = model.to(dev).eval()
+    _state.update(tok=tok, model=model, dev=dev, torch=torch, _config=cfg)
     if not use_cuda:
         # `enabled()` keeps auto off for a CPU-only torch build, but a CUDA build on a box with
         # no visible GPU reaches here, and so does an explicit NEVERTWICE_XRERANK=1. Measured
@@ -166,22 +297,284 @@ def _load():
     return _state
 
 
-def rerank_scores(query: str, passages, batch_size: int = 16):
+class ResidentReranker:
+    """Single-flight, lazily-started resident cross-encoder worker.
+
+    - Zero background threads or heavy imports at construction time.
+    - Loads model once on the first non-empty request and reuses it across calls.
+    - Serializes concurrent calls with a ``threading.Lock`` and runs inference on a
+      persistent single worker thread (keeps CUDA context affinity, avoids cold reloads).
+    - Enforces bounded request timeout; on timeout detaches the tainted executor so the
+      next request recovers cleanly instead of deadlocking behind a hung call.
+    - Supports optional idle auto-unload and idempotent explicit ``close()`` + restart.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        device: str | None = None,
+        max_len: int | None = None,
+        request_timeout_s: float | None = None,
+        idle_timeout_s: float | None = None,
+        loader=None,
+        scorer=None,
+        on_unload=None,
+    ):
+        self._model = model
+        self._device = device
+        self._max_len = max_len
+        self._request_timeout_s = request_timeout_s
+        self._idle_timeout_s = idle_timeout_s
+        self._loader = loader
+        self._scorer = scorer
+        self._on_unload = on_unload
+
+        self._lock = threading.Lock()
+        self._bundle: dict | None = None
+        self._config: tuple | None = None
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._timer: threading.Timer | None = None
+        self._last_used = 0.0
+        self._generation = 0
+        self._stats = {
+            "loads": 0,
+            "calls": 0,
+            "timeouts": 0,
+            "errors": 0,
+            "closes": 0,
+            "idle_closes": 0,
+        }
+
+    def _effective_config(self) -> tuple[str, int, str]:
+        target_model = MODEL if self._model is None else self._model
+        target_max_len = MAX_LEN if self._max_len is None else self._max_len
+        req_dev = _requested_device(self._device)
+        return (target_model, target_max_len, req_dev)
+
+    def _effective_request_timeout(self, override: float | None) -> float:
+        if override is not None:
+            timeout = float(override)
+        elif self._request_timeout_s is not None:
+            timeout = float(self._request_timeout_s)
+        else:
+            timeout = DEFAULT_REQUEST_TIMEOUT_S
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(f"request timeout must be positive, got {timeout!r}")
+        return timeout
+
+    def _effective_idle_timeout(self) -> float:
+        val = DEFAULT_IDLE_TIMEOUT_S if self._idle_timeout_s is None else float(self._idle_timeout_s)
+        return max(0.0, val) if math.isfinite(val) else 0.0
+
+    def is_loaded(self) -> bool:
+        return self._bundle is not None
+
+    def stats(self) -> dict:
+        with self._lock:
+            snap = dict(self._stats)
+            bundle = self._bundle
+            cfg = self._config
+            gen = self._generation
+        snap.update({
+            "loaded": bundle is not None,
+            "device": bundle.get("dev") if isinstance(bundle, dict) else None,
+            "model": cfg[0] if cfg else (MODEL if self._model is None else self._model),
+            "generation": gen,
+        })
+        return snap
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            try:
+                self._timer.cancel()
+            except Exception:                # noqa: BLE001
+                pass
+            self._timer = None
+
+    def _schedule_idle_timer_locked(self) -> None:
+        self._cancel_timer_locked()
+        idle_s = self._effective_idle_timeout()
+        if idle_s <= 0 or self._bundle is None:
+            return
+        gen = self._generation
+        timer = threading.Timer(idle_s, self._idle_close, args=(gen,))
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _idle_close(self, expected_gen: int) -> None:
+        if not self._lock.acquire(blocking=False):
+            return
+        bundle = executor = None
+        try:
+            idle_s = self._effective_idle_timeout()
+            if (self._bundle is None
+                    or self._generation != expected_gen
+                    or idle_s <= 0
+                    or (time.monotonic() - self._last_used) < idle_s):
+                return
+            self._cancel_timer_locked()
+            bundle, executor = self._bundle, self._executor
+            self._bundle = None
+            self._config = None
+            self._executor = None
+            self._generation += 1
+            self._stats["idle_closes"] += 1
+            if self._on_unload is not None:
+                self._on_unload()
+        finally:
+            self._lock.release()
+        _release_bundle(bundle, executor, wait_executor=True)
+
+    def close(self) -> None:
+        """Unload model, cancel idle timer, and shut down the worker thread (idempotent)."""
+        bundle = executor = None
+        with self._lock:
+            self._cancel_timer_locked()
+            had_state = self._bundle is not None or self._executor is not None
+            bundle, executor = self._bundle, self._executor
+            self._bundle = None
+            self._config = None
+            self._executor = None
+            if had_state:
+                self._generation += 1
+                self._stats["closes"] += 1
+            if self._on_unload is not None:
+                self._on_unload()
+        if had_state:
+            _release_bundle(bundle, executor, wait_executor=True)
+
+    def score(self, query: str, passages, batch_size: int = 16,
+              *, timeout_s: float | None = None) -> list[float]:
+        """Score `passages` against `query` using the resident worker."""
+        if not passages:
+            return []
+        if batch_size <= 0:                  # range(0,n,0) raises; a negative step silently drops all
+            raise ValueError("batch_size must be positive")
+        timeout = self._effective_request_timeout(timeout_s)
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=timeout):
+            with self._lock:
+                self._stats["timeouts"] += 1
+            raise TimeoutError(f"cross-encoder worker busy (timed out after {timeout:.3f}s)")
+
+        stale_bundle = stale_executor = None
+        tainted_executor = None
+        try:
+            self._cancel_timer_locked()
+            cfg = self._effective_config()
+            if self._bundle is not None and self._config != cfg:
+                stale_bundle, stale_executor = self._bundle, self._executor
+                self._bundle = None
+                self._config = None
+                self._executor = None
+                self._generation += 1
+                if self._on_unload is not None:
+                    self._on_unload()
+
+            if self._executor is None:
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="nevertwice-ce"
+                )
+            executor = self._executor
+            loader = self._loader or _load
+            scorer = self._scorer or _score_with_bundle
+            need_load = self._bundle is None
+            existing_bundle = self._bundle
+            passages_list = list(passages)
+
+            def _task():
+                loaded_now = False
+                bundle = existing_bundle
+                if bundle is None:
+                    bundle = loader(cfg[0], cfg[2], cfg[1])
+                    loaded_now = True
+                scores = scorer(bundle, query, passages_list, batch_size, cfg[1])
+                return bundle, loaded_now, scores
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._stats["timeouts"] += 1
+                raise TimeoutError(f"cross-encoder request timed out after {timeout:.3f}s")
+
+            fut = executor.submit(_task)
+            try:
+                bundle, loaded_now, scores = fut.result(timeout=remaining)
+            except concurrent.futures.TimeoutError as exc:
+                self._stats["timeouts"] += 1
+                tainted_executor = self._executor
+                self._bundle = None
+                self._config = None
+                self._executor = None
+                self._generation += 1
+                if self._on_unload is not None:
+                    self._on_unload()
+                raise TimeoutError(f"cross-encoder request timed out after {timeout:.3f}s") from exc
+            except Exception:
+                self._stats["errors"] += 1
+                if need_load:
+                    self._bundle = None
+                    self._config = None
+                raise
+
+            if loaded_now:
+                self._bundle = bundle
+                self._config = cfg
+                self._generation += 1
+                self._stats["loads"] += 1
+            self._stats["calls"] += 1
+            self._last_used = time.monotonic()
+            self._schedule_idle_timer_locked()
+            return list(scores)
+        finally:
+            self._lock.release()
+            if stale_bundle is not None or stale_executor is not None:
+                _release_bundle(stale_bundle, stale_executor, wait_executor=True)
+            if tainted_executor is not None:
+                _release_bundle(None, tainted_executor, wait_executor=False)
+
+
+def _default_loader(model_name: str, device: str, max_len: int):
+    return _load(model_name, device, max_len)
+
+
+_default_worker = ResidentReranker(
+    loader=_default_loader,
+    scorer=_score_with_bundle,
+    on_unload=_clear_state_bundle,
+)
+
+
+def _atexit_close() -> None:
+    if _default_worker.is_loaded() or _default_worker._executor is not None:
+        _default_worker.close()
+
+
+atexit.register(_atexit_close)
+
+
+def close() -> None:
+    """Shut down the default resident cross-encoder worker and release its model."""
+    _default_worker.close()
+
+
+def worker_stats() -> dict:
+    """Return a snapshot of the default resident cross-encoder worker statistics."""
+    st = _default_worker.stats()
+    st["fallback_count"] = fallback_count()
+    st["last_error"] = last_error()
+    return st
+
+
+def rerank_scores(query: str, passages, batch_size: int = 16,
+                  *, timeout_s: float | None = None):
     """Relevance logit per passage for `query` (higher = more relevant). Empty → []."""
     if not passages:
         return []
     if batch_size <= 0:                  # range(0,n,0) raises; a negative step silently drops all
         raise ValueError("batch_size must be positive")
-    st = _load()
-    tok, model, dev, torch = st["tok"], st["model"], st["dev"], st["torch"]
-    out = []
-    with torch.no_grad():
-        for i in range(0, len(passages), batch_size):
-            chunk = passages[i:i + batch_size]
-            inp = tok([[query, p] for p in chunk], padding=True, truncation=True,
-                      max_length=MAX_LEN, return_tensors="pt").to(dev)
-            out.extend(model(**inp).logits.view(-1).float().tolist())
-    return out
+    return _default_worker.score(query, passages, batch_size=batch_size, timeout_s=timeout_s)
 
 
 def _note_text(r: dict) -> str:
@@ -191,25 +584,41 @@ def _note_text(r: dict) -> str:
     return " ".join(p for p in parts if p).strip()
 
 
-def reorder(query: str, results: list[dict], k: int) -> list[dict]:
+def reorder(query: str, results: list[dict], k: int,
+            *, timeout_s: float | None = None) -> list[dict]:
     """Re-rank recall result dicts by the cross-encoder and return the top-k, each
     annotated with `xrerank_score`. Degrades safely: if deps are missing, the model
-    fails, or scores don't line up, the input order is preserved (truncated to k)."""
+    fails, times out, returns non-finite values, or scores don't line up, the input
+    order is preserved (truncated to k), ``last_fallback()`` is True, ``last_error()``
+    records the cause, ``fallback_count()`` increments, and a diagnostic is emitted."""
     _state["last_fallback"] = False
+    _state["last_error"] = None
     if not results or len(results) <= 1:
         return results[:k]
+    passages = [_note_text(r) for r in results]
     try:
-        scores = rerank_scores(query, [_note_text(r) for r in results])
-    except Exception:
-        _state["last_fallback"] = True
+        # Keep the 2-arg call shape when timeout_s is unset so existing 2-arg test mocks work.
+        scores = (rerank_scores(query, passages) if timeout_s is None
+                  else rerank_scores(query, passages, timeout_s=timeout_s))
+    except Exception as exc:             # noqa: BLE001 - recall degrades visibly, never crashes
+        _record_fallback(exc)
         return results[:k]
     if not scores or len(scores) != len(results):
-        _state["last_fallback"] = True
+        _record_fallback(
+            f"ValueError: score count mismatch (expected {len(results)}, got {len(scores) if scores else 0})"
+        )
+        return results[:k]
+    try:
+        fscores = [float(s) for s in scores]
+        if not all(math.isfinite(s) for s in fscores):
+            raise ValueError("non-finite cross-encoder score")
+    except Exception as exc:             # noqa: BLE001
+        _record_fallback(exc)
         return results[:k]
     # return fresh dicts (don't mutate the caller's results in place - audit 2026-06-18)
     # Deterministic stem tie-break prevents CUDA fp16 / CPU jitter from flipping near-ties (V2 D1).
     order = sorted(
         range(len(results)),
-        key=lambda i: (-round(float(scores[i]), 6), str(results[i].get("stem") or "")),
+        key=lambda i: (-round(fscores[i], 6), str(results[i].get("stem") or "")),
     )[:k]
-    return [{**results[i], "xrerank_score": round(float(scores[i]), 3)} for i in order]
+    return [{**results[i], "xrerank_score": round(fscores[i], 3)} for i in order]
