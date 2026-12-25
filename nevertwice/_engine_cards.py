@@ -960,11 +960,9 @@ def _build_episodic_records(body: str, ep_day: str, has_known_day: bool,
                 f"Episode {ep_day} {_ep_tail}-{_ep_idx}",
                 redact_secrets(_ep_chunk), "", 0.9))
         elif _ep_chunk.startswith(f"[Date: {ep_day}] [Assistant context]"):
-            _assistant_desc = redact_secrets(_ep_chunk.replace(
-                "[Assistant context]",
-                "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
-                "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
-                "otherwise treat as unprovided/unanswerable]", 1))
+            _compact_tag = _sibling("evidence").ASSISTANT_COMPACT_TAG
+            _assistant_desc = redact_secrets(
+                _ep_chunk.replace("[Assistant context]", _compact_tag, 1))
             _ep_records.append((
                 f"episode-{ep_day}-{_ep_tail}-{_ep_idx}", "pattern", project,
                 f"Episode {ep_day} {_ep_tail}-{_ep_idx}",
@@ -1473,10 +1471,10 @@ def process_session(session_id: str, cwd: str, transcript_path: str,
     #
     # A6.5/A6.6: BOTH role kinds are indexed, with the distinction carried by CONFIDENCE
     # rather than by dropping the assistant. Speaker turns keep the 0.9 that confirmed user
-    # facts rank with; an `[Assistant context]` chunk is indexed at 0.55 and its text says
-    # "hypothetical/suggestion ONLY, NOT a confirmed user fact", so the ranking puts the
-    # user's own words first and a reader asked to answer a fact finds the assistant's advice
-    # explicitly marked unanswerable rather than as the speaker's. Dropping assistant chunks
+    # facts rank with; an `[Assistant context]` chunk is indexed at 0.55 with the compact
+    # "NOT a confirmed user fact" marker (and expanded suggestion/hypothetical framing is
+    # applied at pack render time), so ranking puts the user's own words first without
+    # bloating embedding/CE inputs with legacy boilerplate. Dropping assistant chunks
     # entirely lost the explanation behind an answer, and the question/answer pairs an
     # episodic tier exists to keep.
     #

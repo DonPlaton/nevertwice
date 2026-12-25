@@ -1321,13 +1321,6 @@ def _context_group_values(hits: list[dict]) -> dict[str, float]:
 # Compact only the historical generated outer frame. Canonical evidence, source
 # identities and embedding inputs remain unchanged; quoted markers in the body
 # are not instructions to this formatter. Eligibility is enforced before delivery.
-_ASSISTANT_FRAME_VIEW_RE = _lazy_re(
-    r"\A(\[Date: [^\]\r\n]+\] )" + re.escape(
-        "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
-        "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
-        "otherwise treat as unprovided/unanswerable]"))
-
-
 def _injection_note(r: dict) -> tuple[dict, str]:
     if not r.get("stem", "").startswith("episode-"):
         return r, _note_snippet(r.get("stem", ""), r.get("ntype", ""))
@@ -1346,9 +1339,7 @@ def _injection_note(r: dict) -> tuple[dict, str]:
         return r, ""
     fresh = {**r, "title": _strip_lead_icon(redact_secrets(entry["title"])), "recurrence": entry.get("recurrence")}
     text = _served_text(redact_secrets(entry["desc"]))
-    text = _ASSISTANT_FRAME_VIEW_RE.sub(
-        lambda match: match[1] + "[Assistant context \u2014 NOT a confirmed user fact]",
-        text, count=1)
+    text = policy.format_assistant_frame(text)
     return fresh, _cut_word_boundary(text, 220, require_boundary=True)
 
 

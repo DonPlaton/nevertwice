@@ -43,6 +43,31 @@ _PRIOR_ARTIFACT_RE = re.compile(
 )
 _SPEAKER_FRAME_RE = re.compile(r"\A\[Date: [^\]\r\n|]+ \| Speaker: [^\]\r\n]+\]")
 
+ASSISTANT_COMPACT_TAG = "[Assistant context \u2014 NOT a confirmed user fact]"
+ASSISTANT_PACK_TAG = "[Assistant context \u2014 suggestion/hypothetical, NOT a confirmed user fact]"
+_LEGACY_ASSISTANT_FRAME_TEXT = (
+    "[Assistant context \u2014 hypothetical/suggestion ONLY, NOT a confirmed "
+    "user fact; use ONLY if asked about assistant suggestions/hypotheticals, "
+    "otherwise treat as unprovided/unanswerable]"
+)
+_ASSISTANT_FRAME_RE = re.compile(
+    r"\A(\[Date: [^\]\r\n]+\] )(?:"
+    + re.escape(_LEGACY_ASSISTANT_FRAME_TEXT)
+    + r"|"
+    + re.escape(ASSISTANT_COMPACT_TAG)
+    + r"|"
+    + re.escape("[Assistant context]")
+    + r")"
+)
+
+
+def format_assistant_frame(text: str, *, tag: str = ASSISTANT_COMPACT_TAG) -> str:
+    """Normalize only the generated outer assistant frame for derived views.
+
+    Leaves quoted body markers and speaker-framed user turns untouched.
+    """
+    return _ASSISTANT_FRAME_RE.sub(lambda match: match.group(1) + tag, text, count=1)
+
 
 def is_hypothetical_entry(record: dict) -> bool:
     """Recognize both historical source markers without inferring a new status."""
@@ -227,6 +252,8 @@ def _format_pack_item(hit: dict) -> str:
     prev = str(hit.get("prevention") or "").strip()
     earlier = str(hit.get("earlier_text") or "").strip()
     if stem.startswith("episode-"):
+        if desc:
+            desc = format_assistant_frame(desc, tag=ASSISTANT_PACK_TAG)
         lines = [desc] if desc else []
         if prev:
             lines.append(f"Prevention: {prev}")
