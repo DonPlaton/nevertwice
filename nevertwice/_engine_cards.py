@@ -903,18 +903,24 @@ def capture_backend_available() -> bool:
     return llm_available()
 
 
+_CONVERSATION_FROM_RE = re.compile(r"^\s*Conversation from\s+([^\r\n]+?)\s*$", re.I | re.M)
+
+
 def _resolve_episode_day(dt, body: str, episodic_mod) -> tuple[str, bool]:
     """Return `(day_tag, has_known_day)` without fabricating today's date for undated imports."""
     if dt is not None:
-        return dt.strftime("%Y-%m-%d"), True
+        return dt.date().isoformat(), True
+    _temporal = _sibling("temporal")
     mo = episodic_mod._DATE_IN_TRANSCRIPT_RE.search(body or "")
     if mo:
-        cand = mo.group(1)
-        try:
-            datetime.strptime(cand, "%Y-%m-%d")
-            return cand, True
-        except ValueError:
-            pass
+        day = _temporal.normalize_iso_day(mo.group(1))
+        if day is not None:
+            return day, True
+    hdr = _CONVERSATION_FROM_RE.search(body or "")
+    if hdr:
+        day = _temporal.normalize_iso_day(hdr.group(1).strip().rstrip(":"))
+        if day is not None:
+            return day, True
     return "unknown", False
 
 

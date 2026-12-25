@@ -27,14 +27,33 @@ Standard library only (`re`, `datetime`): imported lazily through `_sibling("tem
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-__all__ = ["MONTH_NAMES", "resolve_relative_dates", "stamp_date_anchor"]
+__all__ = [
+    "MONTH_NAMES",
+    "parse_timestamp",
+    "normalize_iso_day",
+    "normalize_iso_timestamp",
+    "resolve_relative_dates",
+    "stamp_date_anchor",
+]
 
-#: A bare ISO day. Anything else - a full timestamp, a malformed date, None - is not an anchor,
-#: and a caller that passes one gets its text back unchanged rather than an exception: this runs
-#: on the write path, where a bad date must cost the annotation, never the session.
-_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+#: Locale-independent ISO, slash/LME, LoCoMo, and BEAM date/timestamp patterns.
+#: Ambiguous numeric slash dates (e.g. ``05/06/2023``) are intentionally excluded.
+_ISO_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:([Zz])|([+-])(\d{2}):(\d{2}))?)?$"
+)
+_SLASH_TS_RE = re.compile(
+    r"^(\d{4})/(\d{2})/(\d{2})"
+    r"(?:\s+(?:\((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\)\s+)?(\d{2}):(\d{2})(?::(\d{2}))?)?$",
+    re.I,
+)
+_LOCOMO_TS_RE = re.compile(
+    r"^(\d{1,2}):(\d{2})\s+(am|pm)\s+on\s+(\d{1,2})\s+([A-Za-z]+),\s+(\d{4})$",
+    re.I,
+)
+_BEAM_DATE_RE = re.compile(r"^([A-Za-z]+)-(\d{1,2})-(\d{4})$")
 
 #: "not already annotated". The negative lookahead is what makes the whole module idempotent:
 #: the second pass sees what the first pass wrote and declines to write it again. It accepts
@@ -68,6 +87,116 @@ _WEEKDAYS = {name: i for i, name in enumerate(
 #: the speaker never gave.
 MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July", "August",
                "September", "October", "November", "December")
+_MONTH_NUM = {name.lower(): idx for idx, name in enumerate(MONTH_NAMES, start=1)}
+
+
+def _parse_timestamp_with_precision(ts: object) -> tuple[datetime, bool] | None:
+    """Parse an unambiguous date/timestamp string into ``(datetime, has_time)`` or ``None``.
+
+    Locale-independent and strict: accepts ISO dates/timestamps (``YYYY-MM-DD``,
+    ``YYYY-MM-DD[T ]HH:MM(:SS(.fff...)?)?(Z|±HH:MM)?``), slash ISO and LME timestamps
+    (``YYYY/MM/DD``, ``YYYY/MM/DD HH:MM(:SS)?``, ``YYYY/MM/DD (Mon) HH:MM(:SS)?``),
+    LoCoMo (``%I:%M %p on %d %B, %Y``), and BEAM (``%B-%d-%Y``). Rejects invalid
+    calendar dates, ambiguous numeric slash dates (e.g. ``05/06/2023``), trailing
+    garbage, and non-strings. Never fabricates today's date.
+    """
+    if not isinstance(ts, str):
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+
+    m_iso = _ISO_TS_RE.match(raw)
+    if m_iso:
+        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if m_iso.group(4) is None:
+            try:
+                return datetime(y, mo, d), False
+            except ValueError:
+                return None
+        hh, mm = int(m_iso.group(4)), int(m_iso.group(5))
+        ss = int(m_iso.group(6)) if m_iso.group(6) is not None else 0
+        frac = m_iso.group(7)
+        us = int(frac[:6].ljust(6, "0")) if frac is not None else 0
+        tz = None
+        if m_iso.group(8) is not None:
+            tz = timezone.utc
+        elif m_iso.group(9) is not None:
+            tz_h, tz_m = int(m_iso.group(10)), int(m_iso.group(11))
+            if tz_h >= 24 or tz_m >= 60:
+                return None
+            offset = timedelta(hours=tz_h, minutes=tz_m)
+            tz = timezone(-offset if m_iso.group(9) == "-" else offset)
+        try:
+            return datetime(y, mo, d, hh, mm, ss, us, tzinfo=tz), True
+        except ValueError:
+            return None
+
+    m_slash = _SLASH_TS_RE.match(raw)
+    if m_slash:
+        y, mo, d = int(m_slash.group(1)), int(m_slash.group(2)), int(m_slash.group(3))
+        if m_slash.group(4) is None:
+            try:
+                return datetime(y, mo, d), False
+            except ValueError:
+                return None
+        hh, mm = int(m_slash.group(4)), int(m_slash.group(5))
+        ss = int(m_slash.group(6)) if m_slash.group(6) is not None else 0
+        try:
+            return datetime(y, mo, d, hh, mm, ss), True
+        except ValueError:
+            return None
+
+    m_locomo = _LOCOMO_TS_RE.match(raw)
+    if m_locomo:
+        hh12, mm = int(m_locomo.group(1)), int(m_locomo.group(2))
+        ampm = m_locomo.group(3).lower()
+        d = int(m_locomo.group(4))
+        mo = _MONTH_NUM.get(m_locomo.group(5).lower())
+        y = int(m_locomo.group(6))
+        if mo is None or not (1 <= hh12 <= 12):
+            return None
+        hh24 = (hh12 % 12) + (12 if ampm == "pm" else 0)
+        try:
+            return datetime(y, mo, d, hh24, mm), True
+        except ValueError:
+            return None
+
+    m_beam = _BEAM_DATE_RE.match(raw)
+    if m_beam:
+        mo = _MONTH_NUM.get(m_beam.group(1).lower())
+        d = int(m_beam.group(2))
+        y = int(m_beam.group(3))
+        if mo is None:
+            return None
+        try:
+            return datetime(y, mo, d), False
+        except ValueError:
+            return None
+
+    return None
+
+
+def parse_timestamp(ts: object) -> datetime | None:
+    """Parse an unambiguous date or timestamp string into a ``datetime``, or ``None``."""
+    parsed = _parse_timestamp_with_precision(ts)
+    return parsed[0] if parsed is not None else None
+
+
+def normalize_iso_day(ts: object) -> str | None:
+    """Normalize an unambiguous date or timestamp string to ``YYYY-MM-DD``, or ``None``."""
+    dt = parse_timestamp(ts)
+    return dt.date().isoformat() if dt is not None else None
+
+
+def normalize_iso_timestamp(ts: object) -> str | None:
+    """Normalize an unambiguous date or timestamp string to an ISO-8601 timestamp, or ``None``.
+
+    A date without a time component formats at midnight (``YYYY-MM-DDT00:00:00``).
+    Explicit timezone offsets (including ``Z`` normalized to ``+00:00``) are preserved.
+    """
+    dt = parse_timestamp(ts)
+    return dt.isoformat() if dt is not None else None
 
 
 def resolve_relative_dates(text: str, anchor_date: str | None) -> str:
@@ -88,13 +217,10 @@ def resolve_relative_dates(text: str, anchor_date: str | None) -> str:
     """
     if not text or not anchor_date:
         return text
-    day = str(anchor_date).strip()[:10]
-    if not _DAY_RE.fullmatch(day):
+    dt = parse_timestamp(anchor_date)
+    if dt is None:
         return text
-    try:
-        base = datetime.strptime(day, "%Y-%m-%d").date()
-    except ValueError:
-        return text                              # 2023-02-30: shaped like a date, is not one
+    base = dt.date()
 
     def _relative_day(match: "re.Match", direction: int) -> str:
         phrase = match.group(1)
@@ -161,8 +287,8 @@ def stamp_date_anchor(desc: str, anchor_date: str | None) -> str:
     """
     if not isinstance(desc, str) or not anchor_date:
         return desc
-    day = str(anchor_date).strip()[:10]
-    if not _DAY_RE.fullmatch(day):
+    day = normalize_iso_day(anchor_date)
+    if day is None:
         return desc
     tag = f"[Date: {day}]"
     if tag in desc:

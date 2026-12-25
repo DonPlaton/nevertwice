@@ -698,10 +698,10 @@ def read_transcript(path: str, from_byte: int = 0, *,
 def _parse_iso(ts: str | None) -> datetime | None:
     if not ts:
         return None
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
-    except (ValueError, TypeError):
+    dt = _sibling("temporal").parse_timestamp(ts)
+    if dt is None:
         return None
+    return dt.astimezone()
 
 
 # ── Ollama ────────────────────────────────────────────────────────────

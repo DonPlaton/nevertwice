@@ -56,10 +56,12 @@ try:
     from . import evidence as _evidence
     from . import lenses as _lenses
     from . import session_delta as _session_delta
+    from . import temporal as _temporal
 except ImportError:                 # run as a script, not as a package
     import evidence as _evidence
     import lenses as _lenses
     import session_delta as _session_delta
+    import temporal as _temporal
 import emit as _emit
 
 CacheReadUnavailable = m.CacheReadUnavailable
@@ -749,9 +751,10 @@ def capture_session(text: str, *, project: str | None = None,
     `ingest.py` run, tagged with `agent`. Returns a summary dict:
     `{stored, project, agent, patterns, mistakes, decisions, session_id}`.
 
-    A stable `session_id` makes re-ingestion idempotent. `date` (ISO `YYYY-MM-DD`, or a
-    full ISO timestamp) says when the session happened - an importer of old transcripts
-    places its facts in time, and `as_of` can then answer for that time; default today.
+    A stable `session_id` makes re-ingestion idempotent. `date` (ISO `YYYY-MM-DD` or full
+    ISO timestamp, slash/LME, LoCoMo, or BEAM unambiguous date) says when the session
+    happened - an importer of old transcripts places its facts in time, and `as_of` can then
+    answer for that time; default today.
     Needs an LLM backend (cloud key or local Ollama) unless `NEVERTWICE_EXTRACT_MODE=episodic`;
     raises RuntimeError if none is reachable or the vault lock is busy, ValueError on empty
     text, malformed date, or contradictory mode config. `embed=False` registers episodic text
@@ -759,8 +762,14 @@ def capture_session(text: str, *, project: str | None = None,
     Raises `CacheReadUnavailable` when a required cache read cannot be admitted."""
     if not text or not text.strip():
         raise ValueError("empty transcript text")
-    if date is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}(T\S+)?", date):
-        raise ValueError(f"date must be ISO YYYY-MM-DD or a full ISO timestamp, got {date!r}")
+    if date is not None:
+        parsed_date = _temporal._parse_timestamp_with_precision(date)
+        if parsed_date is None:
+            raise ValueError(
+                f"date must be an unambiguous ISO, slash/LME, LoCoMo, or BEAM date/timestamp, got {date!r}"
+            )
+        dt_val, has_time = parsed_date
+        date = dt_val.isoformat() if has_time else dt_val.date().isoformat()
     agent = (agent or m.DEFAULT_AGENT).strip() or m.DEFAULT_AGENT
     cwd = cwd or os.getcwd()
     sid = session_id or f"ingest-{uuid.uuid4().hex[:16]}"
@@ -883,8 +892,10 @@ def session_recall(
             kept, max_chars=max_chars, is_prefix=is_prefix
         )
     else:
+        has_ep = any(str(r.get("stem") or "").startswith("episode-") for r in kept)
+        meta = m.load_embed_cache() if has_ep else None
         text, admitted = _evidence._format_evidence_pack_with_admitted(
-            kept, max_chars=max_chars, include_guidance=False
+            kept, max_chars=max_chars, metadata=meta, include_guidance=False
         )
     if not text or not admitted:
         ledger.abstained_turns += 1
