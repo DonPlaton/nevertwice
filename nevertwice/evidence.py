@@ -45,21 +45,28 @@ _REMIND_RECALL_RE = re.compile(
     r"\b(?:remind\s+me|can\s+you\s+recall|напомни\w*)\b",
     re.I,
 )
-_PERSONAL_USER_FACT_RE = re.compile(
-    r"\b(?:my|mine|did\s+i|do\s+i|does\s+my|am\s+i|was\s+i|have\s+i|had\s+i|where\s+i|"
-    r"i\s+(?:live|work|own|have|had|bought|booked|chose|picked|selected|decided|"
+_PERSONAL_USER_HISTORY_RE = re.compile(
+    r"\b(?:did\s+i|do\s+i|does\s+my|am\s+i|was\s+i|have\s+i|had\s+i|where\s+i|"
+    r"i\s+(?:(?:actually|really|finally|eventually|ultimately)\s+){0,2}"
+    r"(?:live|lived|work|worked|own|owned|have|had|moved|went|traveled|travelled|"
+    r"stayed|read|watched|ate|met|used|bought|booked|chose|picked|selected|decided|"
     r"adopted|ordered|preferred|named|called|visited|"
-    r"(?:am|was)(?!\s+(?:going|wondering|thinking|looking|reading|checking|reviewing|"
-    r"hoping|trying|revisiting|scanning|browsing|scrolling)\b))|"
-    r"мой|моя|моё|мое|мои|моего|моей|моих|где\s+я|что\s+я|какой\s+[\w\s]{0,20}\s+я)\b",
+    r"(?:am|was)(?!\s+(?:going\s+through|wondering|looking\s+through|reviewing|"
+    r"revisiting|reading\s+through|checking\s+back|browsing|scrolling)\b))|"
+    r"где\s+я|что\s+я|какой\s+[\w\s]{0,20}\s+я)\b",
+    re.I,
+)
+_PERSONAL_USER_FACT_RE = re.compile(
+    r"\b(?:my|mine|мой|моя|моё|мое|мои|моего|моей|моих)\b|" + _PERSONAL_USER_HISTORY_RE.pattern,
     re.I,
 )
 _FACTUAL_CHOICE_RE = re.compile(
     r"\b(?:(?:did|do|does|has|have|had)\s+(?!(?:the\s+)?assistant\b)(?:[\w'-]+\s+){1,4}"
-    r"(?:choose|chose|chosen|select\w*|pick\w*|decid\w*|adopt\w*|buy|bought|own|book\w*|order\w*|prefer\w*)|"
-    r"(?:i|we|(?:the\s+)?user)\s+(?:chose|selected|picked|decided|adopted|bought|own|booked|ordered|preferred)|"
-    r"(?:я|мы|пользователь)\s+(?:(?:уже|тогда|в итоге)\s+){0,2}"
-    r"(?:выбра\w*|реши\w*|утверди\w*|приня\w*|купи\w*|владе\w*|предпочита\w*))",
+    r"(?:choose|chose|chosen|select\w*|pick\w*|decid\w*|adopt\w*|buy|bought|own|book\w*|order\w*|prefer\w*|move\w*|go|went)|"
+    r"(?:i|we|(?:the\s+)?user)\s+(?:(?:actually|really|finally|eventually|ultimately)\s+){0,2}"
+    r"(?:chose|selected|picked|decided|adopted|bought|own|booked|ordered|preferred|moved|went)|"
+    r"(?:я|мы|пользователь)\s+(?:(?:уже|тогда|в итоге|фактически)\s+){0,2}"
+    r"(?:выбра\w*|реши\w*|утверди\w*|приня\w*|купи\w*|владе\w*|предпочита\w*|переехал\w*))",
     re.I,
 )
 _PRIOR_SPEECH_HEAD_RE = re.compile(
@@ -147,9 +154,8 @@ def format_assistant_frame(text: str, *, tag: str | None = None) -> str:
 
     Leaves quoted body markers and speaker-framed user turns untouched.
     """
-    if tag is None:
-        tag = ASSISTANT_COMPACT_TAG
-    return _ASSISTANT_FRAME_RE.sub(lambda match: match.group(1) + tag, text, count=1)
+    resolved_tag = ASSISTANT_COMPACT_TAG if tag is None else tag
+    return _ASSISTANT_FRAME_RE.sub(lambda match: match.group(1) + resolved_tag, text, count=1)
 
 
 def is_hypothetical_entry(record: dict) -> bool:
@@ -178,12 +184,12 @@ def is_assistant_advice_record(record: dict) -> bool:
 def _segment_allows_assistant(segment: str) -> bool:
     if _PRIOR_SPEECH_HEAD_RE.search(segment):
         return True
-    if _FACTUAL_HEAD_RE.search(segment):
+    if (_FACTUAL_HEAD_RE.search(segment)
+            or _FACTUAL_CHOICE_RE.search(segment)
+            or _PERSONAL_USER_HISTORY_RE.search(segment)):
         return False
     if _PRIOR_SPEECH_RE.search(segment):
         return True
-    if _FACTUAL_CHOICE_RE.search(segment):
-        return False
     for artifact in _PRIOR_ARTIFACT_RE.finditer(segment):
         # A neighboring Russian conditional particle makes this a new request,
         # not a reference to an artifact already provided in a prior turn.

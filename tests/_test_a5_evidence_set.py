@@ -370,19 +370,46 @@ class D5GuardedRareTermBridge(unittest.TestCase):
         with patch.dict(os.environ, {"NEVERTWICE_TELEMETRY_READONLY": "1"}):
             m.register_note_text(saved2)
             hits_off, _ = search.search_core(
-                "inverter tripped", PROJECT, k=1, rerank=False, xrerank=False, rare_bridge=False,
+                "inverter tripped", PROJECT, k=2, rerank=False, xrerank=False, rare_bridge=False,
             )
-            self.assertEqual([h["stem"] for h in hits_off], ["episode-2026-02-01-anc-0"])
+            self.assertNotIn("episode-2026-02-02-brg-0", [h["stem"] for h in hits_off])
 
             hits_on, _ = search.search_core(
-                "inverter tripped", PROJECT, k=1, rerank=False, xrerank=False, rare_bridge=True,
+                "inverter tripped", PROJECT, k=2, rerank=False, xrerank=False, rare_bridge=True,
             )
             stems_on = [h["stem"] for h in hits_on]
+            self.assertLessEqual(len(hits_on), 2)
+            self.assertIn("episode-2026-02-01-anc-0", stems_on)
             self.assertIn("episode-2026-02-02-brg-0", stems_on)
             self.assertNotIn("episode-2026-02-03-drf-0", stems_on)  # drift blocked!
             bridged = [h for h in hits_on if h.get("via") == "rare_bridge"]
             self.assertEqual(len(bridged), 1)
             self.assertLessEqual(len(bridged), 2)
+
+            # B2: rare_bridge MUST stay strictly <= k even at k=10 with expand_neighbors=False.
+            hits_k10, _ = search.search_core(
+                "routine garden task", PROJECT, k=10, rerank=False, xrerank=False,
+                rare_bridge=True, expand_neighbors=False,
+            )
+            self.assertLessEqual(len(hits_k10), 10)
+            # Direct unit check: 10 existing hits + 2 bridge candidates -> capped at 10 (head protected).
+            direct_10 = [
+                {"score": round(1.0 - i * 0.05, 2), "ntype": "pattern", "project": PROJECT,
+                 "title": f"Filler {i}", "stem": f"episode-2026-01-01-f{i:03d}-0",
+                 "description": f"[Date: 2026-01-01 | Speaker: user] Helios7 inverter tripped task {i} zephyrcoil.",
+                 "prevention": "", "low_confidence": False}
+                for i in range(10)
+            ]
+            # Use the seeded authoritative corpus where brg-0 shares zephyrcoil + Helios7.
+            direct_10[0]["stem"] = "episode-2026-02-01-anc-0"
+            bridged_k10 = search._guarded_rare_bridge(
+                direct_10,
+                [(s, r) for s, r in m.load_embed_cache().items() if isinstance(r, dict)],
+                "inverter tripped", k=10,
+            )
+            self.assertLessEqual(len(bridged_k10), 10)
+            self.assertEqual(bridged_k10[0]["stem"], "episode-2026-02-01-anc-0")
+            self.assertTrue(any(h.get("via") == "rare_bridge" for h in bridged_k10))
 
     def test_rare_bridge_never_expands_from_assistant_anchor(self):
         vault = make_sandbox(m, offline=True)

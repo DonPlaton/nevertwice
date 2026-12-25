@@ -90,6 +90,15 @@ class DefectAPropositionGate(unittest.TestCase):
             "I was reviewing our previous conversation about my apartment. Can you remind me what my rent is?",
             "Can you remind me where I live?",
             "Can you remind me what my sister's birthday is?",
+            # Exact Astra B4/B5 regression cases:
+            "Looking back at our previous conversation, can you remind me which city I actually chose: Lisbon or Paris?",
+            "Of the cities we discussed, did I choose Lisbon or Paris?",
+            "In our previous chat, can you remind me what book I was reading?",
+            "In our previous chat, can you remind me where I was going?",
+            "In our previous chat, can you remind me which city I moved to?",
+            "In our previous chat, can you remind me what city I chose?",
+            "Which city did I choose?",
+            "Can you remind me what my dog is called?",
             "В прошлом разговоре какой город я выбрал?",
             "Мы обсуждали три ноутбука, но какой ноутбук я купил?",
         )

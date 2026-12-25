@@ -231,43 +231,43 @@ def _resolve_expand_neighbors(expand_neighbors: bool | None) -> bool:
     """Resolve post-ranking adaptive verified neighbor expansion (A3.2).
 
     Explicit ``expand_neighbors`` wins; else ``NEVERTWICE_ADAPTIVE_EXPAND`` (1/0/auto).
-    Defaults to ``False`` when called without opting in so existing ``len(hits) <= k``
-    contracts remain untouched; set ``NEVERTWICE_ADAPTIVE_EXPAND=1`` or pass
-    ``expand_neighbors=True`` to enable adaptive expansion.
+    Defaults to ``False`` to preserve existing ``complete_context`` / ``k=1`` no-IO
+    contracts (see ``tests/_test_episode_context_delivery.py`` and
+    ``tests/_test_search_fallback_and_tokens.py``). Pass ``expand_neighbors=True`` or
+    set ``NEVERTWICE_ADAPTIVE_EXPAND=1`` to enable adaptive expansion.
     """
     if expand_neighbors is not None:
         return bool(expand_neighbors)
-    raw = os.environ.get("NEVERTWICE_ADAPTIVE_EXPAND", "auto").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    return False
+    raw = os.environ.get("NEVERTWICE_ADAPTIVE_EXPAND", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _resolve_two_pool(two_pool: bool | None) -> bool:
     """Resolve two-pool assistant retrieval (A3.3).
 
-    Explicit ``two_pool`` wins; else ``NEVERTWICE_TWO_POOL`` (1/0). Default ``True``
-    after passing Gate A3 (``ssa: 1/6 -> 6/6``, ``+8.0 pp`` vs ``B0``, ``0`` D11
-    regressions); set ``NEVERTWICE_TWO_POOL=0`` to opt out.
+    Explicit ``two_pool`` wins; else ``NEVERTWICE_TWO_POOL`` (1/0).
+    Defaults to ``True`` (explicit ``0``/``false``/``no``/``off`` opts out).
     """
     if two_pool is not None:
         return bool(two_pool)
     raw = os.environ.get("NEVERTWICE_TWO_POOL", "1").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return raw not in ("0", "false", "no", "off")
 
 
 def _resolve_temporal_parse(temporal_parse: bool | None) -> bool:
+    """Resolve read-time temporal query parsing (D4). Defaults to ``True`` (``0`` opts out)."""
     if temporal_parse is not None:
         return bool(temporal_parse)
-    return os.environ.get("NEVERTWICE_TEMPORAL_PARSE", "1").strip().lower() in ("1", "true", "yes", "on")
+    raw = os.environ.get("NEVERTWICE_TEMPORAL_PARSE", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 def _resolve_rare_bridge(rare_bridge: bool | None) -> bool:
+    """Resolve guarded 1-hop rare-term bridge (D5). Defaults to ``True`` (``0`` opts out)."""
     if rare_bridge is not None:
         return bool(rare_bridge)
-    return os.environ.get("NEVERTWICE_RARE_BRIDGE", "1").strip().lower() in ("1", "true", "yes", "on")
+    raw = os.environ.get("NEVERTWICE_RARE_BRIDGE", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 def _entity_tokens(text: str) -> set[str]:
@@ -283,6 +283,7 @@ def _guarded_rare_bridge(
     max_anchors: int = 3,
     max_terms_per_anchor: int = 2,
     max_additions: int = 2,
+    k: int | None = None,
 ) -> list[dict]:
     """Guarded 1-hop rare-term bridge (D5): authoritative anchors only, df band, anti-drift."""
     if not results or not scoped_authoritative:
@@ -352,6 +353,12 @@ def _guarded_rare_bridge(
          "via": "rare_bridge"}
         for sc, s, r in scored_candidates[:max_additions]
     ]
+    if k is not None and k >= 1:
+        add_list = added[:max(0, k - 1)]  # keep rank-0 authoritative anchor protected
+        if not add_list:
+            return list(results)[:k]
+        keep_head = max(1, k - len(add_list))
+        return list(results)[:keep_head] + add_list
     return list(results) + added
 
 
@@ -462,11 +469,15 @@ def search_core(query: str, project: str | None = None, k: int = 10,
 
     def with_context(hits):
         if use_bridge:
-            hits = _guarded_rare_bridge(hits, authoritative_scoped, query)
-        extra = {"expand_neighbors": True} if use_expand else {}
+            hits = _guarded_rare_bridge(hits, authoritative_scoped, query, k=k)
+        if use_expand:
+            return m._complete_episode_context(
+                hits, query, project, k, candidates=ctx_cache,
+                allow_assistant_fallback=assistant_only_store,
+                expand_neighbors=True)
         return m._complete_episode_context(
             hits, query, project, k, candidates=ctx_cache,
-            allow_assistant_fallback=assistant_only_store, **extra)
+            allow_assistant_fallback=assistant_only_store)
 
     def _merge_assistant_pool(factual_hits: list[dict], qvec_for_pool) -> list[dict]:
         if not assistant_candidates:
