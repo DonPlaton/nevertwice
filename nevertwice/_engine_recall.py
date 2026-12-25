@@ -113,7 +113,8 @@ def _store_recall_records(new_notes, *, embed: bool):
         if stem.startswith("episode-") and len(rec) > 7:
             # Canonical provenance distinguishes deliberate Markdown deletion from
             # legacy cache-only evidence when rebuilding. It is not a rank signal.
-            for key in ("episode_source", "recurrence", "resolved", "episode_context"):
+            for key in ("episode_source", "recurrence", "resolved", "episode_context",
+                        "episode_role", "episode_prev_q"):
                 if key in rec[7]:
                     entry[key] = rec[7][key]
         cache[stem] = entry
@@ -987,17 +988,19 @@ def retrieve_relevant(project: str, query: str, k: int,
 
 
 def _complete_episode_context(hits, query, project, k, *, candidates=None,
-                              allow_assistant_fallback=False):
+                              allow_assistant_fallback=False,
+                              expand_neighbors=False, max_group_chars=1800):
     """One bounded canonical lookup shared by on-demand and hook retrieval."""
-    if k <= 1 or len(hits) < 2:
+    if not expand_neighbors and (k <= 1 or len(hits) < 2):
         return hits
-    stems = [hit.get("stem", "") for hit in hits[:k - 1]
+    anchor_slice = hits[:max(1, k)] if expand_neighbors else hits[:k - 1]
+    stems = [hit.get("stem", "") for hit in anchor_slice
              if hit.get("stem", "").startswith("episode-")][:4]
     if not stems:
         return hits
     records = candidates or {}
     policy = _sibling("evidence")
-    if len(hits) >= k:
+    if not expand_neighbors and len(hits) >= k:
         tail = hits[k - 1]
         row = records.get(tail.get("stem"), tail)
         query_terms = {term for term in _tokens(query or "") if not term.isdigit()}
@@ -1021,6 +1024,10 @@ def _complete_episode_context(hits, query, project, k, *, candidates=None,
         following = head.get("episode_context", {}).get("next")
         verified[stem] = sorted(neighbors.get(stem, ()),
                                 key=lambda row: row["stem"] != following)
+    if expand_neighbors:
+        return policy.expand_verified_neighbors(
+            hits, verified, query, max_anchors=4, max_group_chars=max_group_chars,
+            allow_assistant_fallback=allow_assistant_fallback)
     return policy.complete_context(hits, verified, query, k, records=records,
                                    allow_assistant_fallback=allow_assistant_fallback)
 

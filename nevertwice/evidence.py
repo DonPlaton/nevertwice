@@ -27,12 +27,57 @@ _PRIOR_SPEECH_RE = re.compile(
 )
 _FACTUAL_CHOICE_RE = re.compile(
     r"\b(?:(?:did|do|does|has|have|had)\s+(?!(?:the\s+)?assistant\b)(?:[\w'-]+\s+){1,4}"
-    r"(?:choose|chose|chosen|select\w*|pick\w*|decid\w*|adopt\w*)|"
-    r"(?:i|we|(?:the\s+)?user)\s+(?:chose|selected|picked|decided|adopted)|"
+    r"(?:choose|chose|chosen|select\w*|pick\w*|decid\w*|adopt\w*|buy|bought|own|book\w*|order\w*|prefer\w*)|"
+    r"(?:i|we|(?:the\s+)?user)\s+(?:chose|selected|picked|decided|adopted|bought|own|booked|ordered|preferred)|"
     r"(?:я|мы|пользователь)\s+(?:(?:уже|тогда|в итоге)\s+){0,2}"
-    r"(?:выбра\w*|реши\w*|утверди\w*|приня\w*))\b",
+    r"(?:выбра\w*|реши\w*|утверди\w*|приня\w*|купи\w*|владе\w*|предпочита\w*))",
     re.I,
 )
+_PRIOR_SPEECH_HEAD_RE = re.compile(
+    r"\A\s*(?:"
+    r"(?:what|which|when|where|how)\s+(?:[\w'-]+\s+){0,3}"
+    r"(?:did|do|does|had|have|has)\s+(?:you|(?:the\s+)?assistant)\s+"
+    r"(?:(?:previously|earlier|once|already|originally)\s+){0,2}"
+    r"(?:say|said|tell|told|mention\w*|suggest\w*|recommend\w*|propos\w*|explain\w*|advis\w*|list\w*|provid\w*|giv\w*|compil\w*)"
+    r"|did\s+(?:you|(?:the\s+)?assistant)\s+"
+    r"(?:(?:previously|earlier|once|already|originally)\s+){0,2}"
+    r"(?:say|tell|mention|suggest|recommend|propose|explain|advise|list|provide|give|compile)"
+    r"|что\s+(?:ты|вы|ассистент\w*)\s+(?:(?:раньше|ранее|тогда|мне|уже)\s+){0,2}"
+    r"(?:говорил\w*|сказал\w*|упоминал\w*|советовал\w*|предлагал\w*|предложил\w*|"
+    r"рекомендовал\w*|объяснял\w*|объяснил\w*|писал\w*|написал\w*|дал\w*|перечислил\w*|составил\w*)"
+    r")",
+    re.I,
+)
+_FACTUAL_HEAD_RE = re.compile(
+    r"\A\s*(?:"
+    r"(?:which|what)\s+(?:[\w'-]+\s+){0,4}(?:did|do|does|have|has|had)\s+(?:i|we|(?:the\s+)?user)\s+"
+    r"(?:(?:actually|really|finally|eventually|ultimately)\s+){0,2}"
+    r"(?:choose|chose|chosen|select|pick|decide|adopt|buy|own|book|order|prefer|use|get|take)"
+    r"|(?:какой|какую|какое|какие|что)\s+(?:[\w'-]+\s+){0,3}(?:я|мы|пользователь)\s+"
+    r"(?:(?:уже|тогда|в\s+итоге|фактически|на\s+самом\s+деле)\s+){0,3}"
+    r"(?:выбра\w*|реши\w*|купи\w*|приня\w*|взял\w*|предпочел\w*|предпочла|предпочли)"
+    r")",
+    re.I,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;\n])\s+")
+_SYSTEM_MARKER_RE = re.compile(r"\[System context\]")
+_TOOL_MARKER_RE = re.compile(r"\[Tool observation; not a user assertion\]")
+_CONTINUATION_LIST_RE = re.compile(
+    r"(?:^\s*(?:[-*•+]|\d+[.)]|step\s+\d+:)|[,;:\-–—]\s*$)",
+    re.I | re.M,
+)
+_ANAPHORA_RE = re.compile(
+    r"\b(?:it|its|that|this|those|these|they|them|their|he|she|above|below|same|there|then|"
+    r"это|этот|эта|эти|того|тому|них|они|там|тогда)\b",
+    re.I,
+)
+_EXPAND_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "which", "when",
+    "where", "who", "how", "did", "does", "was", "were", "are", "have", "has",
+    "had", "about", "into", "your", "you", "assistant", "suggest", "suggested",
+    "said", "say", "tell", "told", "mention", "mentioned", "recommend", "recommended",
+    "что", "как", "где", "когда", "это", "или", "для", "про", "при", "ассистент",
+})
 _PRIOR_ARTIFACT_RE = re.compile(
     r"\b(?:you\s+(?:(?:had|have|previously|earlier|once|already)\s+){0,2}"
     r"(?:provided|gave|given|listed|compiled)|"
@@ -79,28 +124,67 @@ def is_hypothetical_entry(record: dict) -> bool:
     return "[Assistant context" in desc or "[Hypothetical / Assistant suggestion]" in desc
 
 
+def is_assistant_advice_record(record: dict) -> bool:
+    """True only for genuine assistant replies (excludes system & tool observations)."""
+    if not is_hypothetical_entry(record):
+        return False
+    role = str(record.get("episode_role") or "").strip().lower()
+    if role in ("system", "tool_observation", "speaker"):
+        return False
+    desc = str(record.get("desc", "") or record.get("description", ""))
+    if _SYSTEM_MARKER_RE.search(desc) or _TOOL_MARKER_RE.search(desc):
+        return False
+    return True
+
+
+def _segment_allows_assistant(segment: str) -> bool:
+    if _PRIOR_SPEECH_HEAD_RE.search(segment):
+        return True
+    if _FACTUAL_HEAD_RE.search(segment):
+        return False
+    if _PRIOR_SPEECH_RE.search(segment):
+        return True
+    if _FACTUAL_CHOICE_RE.search(segment):
+        return False
+    for artifact in _PRIOR_ARTIFACT_RE.finditer(segment):
+        # A neighboring Russian conditional particle makes this a new request,
+        # not a reference to an artifact already provided in a prior turn.
+        if (re.search(r"\bбы\s*$", segment[:artifact.start()], re.I)
+                or re.match(r"\s+бы\b", segment[artifact.end():], re.I)):
+            continue
+        return True
+    return bool(ASSISTANT_QUERY_RE.search(segment))
+
+
+def classify_query_intent(query: str | None) -> str:
+    """Classify the requested proposition: ``'speech'``, ``'advice'``, or ``'factual'``."""
+    text = (query or "").strip()
+    if not text:
+        return "factual"
+    segments = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    questions = [s for s in segments if "?" in s]
+    targets = questions if questions else segments
+    for seg in targets:
+        if _PRIOR_SPEECH_HEAD_RE.search(seg):
+            return "speech"
+    if questions:
+        for seg in questions:
+            if _segment_allows_assistant(seg):
+                return "speech" if (_PRIOR_SPEECH_RE.search(seg) or _PRIOR_ARTIFACT_RE.search(seg)) else "advice"
+        return "factual"
+    if _segment_allows_assistant(text):
+        return "speech" if (_PRIOR_SPEECH_RE.search(text) or _PRIOR_ARTIFACT_RE.search(text)) else "advice"
+    return "factual"
+
+
 def allows_assistant_evidence(query: str | None) -> bool:
     """Explicit speech/advice queries may use attributed assistant context.
 
-    A question about the user's actual choice stays factual even when it contains
-    a generic cue such as 'option'. An explicit request for what the assistant
-    said remains a speech request even if its quoted topic mentions a choice.
+    Classifies the requested proposition rather than declarative preambles:
+    ``"You recommended Paris. Which city did I choose?"`` is factual (False),
+    while ``"What did you say I chose?"`` asks about prior speech (True).
     """
-    text = query or ""
-    if _PRIOR_SPEECH_RE.search(text):
-        return True
-    if _FACTUAL_CHOICE_RE.search(text):
-        return False
-    # A prior list is assistant evidence, but a background reference to it must
-    # not override a question about the user's actual choice.
-    for artifact in _PRIOR_ARTIFACT_RE.finditer(text):
-        # A neighboring Russian conditional particle makes this a new request,
-        # not a reference to an artifact already provided in a prior turn.
-        if (re.search(r"\bбы\s*$", text[:artifact.start()], re.I)
-                or re.match(r"\s+бы\b", text[artifact.end():], re.I)):
-            continue
-        return True
-    return bool(ASSISTANT_QUERY_RE.search(text))
+    return classify_query_intent(query) != "factual"
 
 
 def select_candidates(candidates: list, query: str | None,
@@ -126,8 +210,190 @@ def source_body(record: dict) -> str:
     frame = _SPEAKER_FRAME_RE.match(text)
     if frame:
         return text[frame.end():].lstrip()
-    return re.sub(r"\A\[Date: [^\]\r\n]+\]\s*\[Assistant context[^\]\r\n]*\]\s*",
+    body = re.sub(r"\A\[Date: [^\]\r\n]+\]\s*\[Assistant context[^\]\r\n]*\]\s*",
                   "", text, count=1)
+    body = re.sub(r"\A\[System context\]\s*", "", body, count=1)
+    return re.sub(r"\A\[Tool observation; not a user assertion\]\s*", "", body, count=1)
+
+
+def _record_role_kind(record: dict) -> str:
+    role = str(record.get("episode_role") or "").strip().lower()
+    if role in ("assistant", "system", "tool_observation", "speaker"):
+        return role
+    desc = str(record.get("desc", "") or record.get("description", ""))
+    if _TOOL_MARKER_RE.search(desc):
+        return "tool_observation"
+    if _SYSTEM_MARKER_RE.search(desc):
+        return "system"
+    if is_hypothetical_entry(record):
+        return "assistant"
+    return "speaker"
+
+
+def rank_assistant_pool(
+    query: str,
+    candidates: list[tuple[str, dict]],
+    *,
+    tokenize,
+    bm25_fn,
+    qvec: list[float] | None = None,
+    cosine_fn=None,
+) -> list[tuple[str, float, dict]]:
+    """Rank genuine assistant candidates with R_A independent of confidence/authority.
+
+    ``R_A(c) = 1/(60+r_dense) + 1/(60+r_bm25) + 0.5/(60+r_prevQ)``
+    Missing ranks contribute ``0.0``. Generated framing tags are excluded from BM25.
+    """
+    pool = [(s, r) for s, r in candidates
+            if not s.startswith("episode-src-") and is_assistant_advice_record(r)]
+    if not pool:
+        return []
+    qtok = {t for t in tokenize(query or "") if t}
+
+    dense_rank: dict[str, int] = {}
+    if qvec and cosine_fn is not None:
+        sims = []
+        for s, r in pool:
+            vec = r.get("vec")
+            if isinstance(vec, list) and vec:
+                sim = float(cosine_fn(qvec, vec))
+                if sim > 0.0:
+                    sims.append((sim, s))
+        sims.sort(key=lambda pair: (-pair[0], pair[1]))
+        dense_rank = {s: idx for idx, (_, s) in enumerate(sims, 1)}
+
+    bm25_rank: dict[str, int] = {}
+    if qtok:
+        body_cands = [(s, {"title": "", "desc": source_body(r)}) for s, r in pool]
+        scores = bm25_fn(qtok, body_cands)
+        ranked = sorted(((sc, s) for s, sc in scores.items() if sc > 0),
+                        key=lambda pair: (-pair[0], pair[1]))
+        bm25_rank = {s: idx for idx, (_, s) in enumerate(ranked, 1)}
+
+    prevq_rank: dict[str, int] = {}
+    if qtok:
+        prevq_cands = [
+            (s, {"title": "", "desc": str(r.get("episode_prev_q") or "")})
+            for s, r in pool if str(r.get("episode_prev_q") or "").strip()
+        ]
+        if prevq_cands:
+            pscores = bm25_fn(qtok, prevq_cands)
+            pranked = sorted(((sc, s) for s, sc in pscores.items() if sc > 0),
+                             key=lambda pair: (-pair[0], pair[1]))
+            prevq_rank = {s: idx for idx, (_, s) in enumerate(pranked, 1)}
+
+    out = []
+    for s, r in pool:
+        r_a = (
+            (1.0 / (60.0 + dense_rank[s]) if s in dense_rank else 0.0)
+            + (1.0 / (60.0 + bm25_rank[s]) if s in bm25_rank else 0.0)
+            + (0.5 / (60.0 + prevq_rank[s]) if s in prevq_rank else 0.0)
+        )
+        if r_a > 0.0:
+            out.append((s, r_a, r))
+    out.sort(key=lambda item: (-item[1], item[0]))
+    return out
+
+
+def _neighbor_admissible(anchor: dict, neighbor: dict, query: str) -> bool:
+    """Admit a verified neighbor only on role-safe continuation, reference, or query gain."""
+    a_role = _record_role_kind(anchor)
+    n_role = _record_role_kind(neighbor)
+    if a_role != n_role:
+        return False
+    a_body = source_body(anchor).strip()
+    n_body = source_body(neighbor).strip()
+    if not n_body or n_body == a_body:
+        return False
+    # 1. Continuation of same-role reply/list or incomplete sentence.
+    if (_CONTINUATION_LIST_RE.search(a_body) or _CONTINUATION_LIST_RE.match(n_body)
+            or (a_body and a_body[-1] not in ".!?" )
+            or (n_body and n_body[0].islower())):
+        return True
+    # 2. Reference resolution.
+    if _ANAPHORA_RE.search(n_body):
+        return True
+    # 3. Distinct query-relevant evidence.
+    q_terms = {t for t in re.findall(r"\w+", (query or "").lower())
+               if len(t) > 2 and t not in _EXPAND_STOPWORDS}
+    if q_terms:
+        a_terms = set(re.findall(r"\w+", a_body.lower()))
+        n_terms = set(re.findall(r"\w+", n_body.lower()))
+        if (q_terms & n_terms) - a_terms:
+            return True
+    return False
+
+
+def expand_verified_neighbors(
+    hits: list[dict],
+    neighbors: dict,
+    query: str | None,
+    *,
+    max_anchors: int = 4,
+    max_group_chars: int = 1800,
+    allow_assistant_fallback: bool = False,
+) -> list[dict]:
+    """Post-ranking adaptive expansion over verified neighbors within a per-group char cap.
+
+    Inspects up to ``max_anchors`` diversified episode anchors (1 prev + 1 next each),
+    never crosses incompatible roles (assistant vs system vs tool_observation), preserves
+    ``context_of``, ``low_confidence=True``, role, date, and source ID.
+    """
+    if not hits or not neighbors:
+        return hits
+    present = {h.get("stem") for h in hits if h.get("stem")}
+    seen_anchors: set[str] = set()
+    anchor_budget = max(0, int(max_anchors))
+    additions_by_stem: dict[str, list[dict]] = {}
+    for hit in hits:
+        if anchor_budget <= 0:
+            break
+        stem = str(hit.get("stem") or "")
+        if not stem.startswith("episode-") or stem in seen_anchors:
+            continue
+        seen_anchors.add(stem)
+        opts = neighbors.get(stem) or ()
+        if not opts:
+            continue
+        anchor_budget -= 1
+        eligible = select_candidates(
+            [(row["stem"], row) for row in opts if row.get("stem") not in present],
+            query, allow_assistant_fallback=allow_assistant_fallback,
+        )
+        group_chars = len(format_assistant_frame(
+            str(hit.get("description") or hit.get("desc") or ""), tag=ASSISTANT_PACK_TAG
+        ))
+        admitted: list[dict] = []
+        for nid, row in eligible:
+            if nid in present or not _neighbor_admissible(hit, row, query or ""):
+                continue
+            rendered_len = len(format_assistant_frame(str(row.get("desc") or ""), tag=ASSISTANT_PACK_TAG))
+            if group_chars + rendered_len > max_group_chars:
+                continue
+            group_chars += rendered_len
+            present.add(nid)
+            child = {
+                "score": 0.0, "low_confidence": True, "context_of": stem,
+                "via": "verified neighbor", "stem": nid,
+                "ntype": row["ntype"], "title": row["title"],
+                "project": row["project"], "episode_project": row["project"],
+                "description": row["desc"], "prevention": row.get("prevention", ""),
+                "recurrence": row.get("recurrence"),
+            }
+            if row.get("episode_role"):
+                child["episode_role"] = row["episode_role"]
+            admitted.append(child)
+        if admitted:
+            additions_by_stem[stem] = admitted
+    if not additions_by_stem:
+        return hits
+    out: list[dict] = []
+    for hit in hits:
+        out.append(hit)
+        stem = str(hit.get("stem") or "")
+        if stem in additions_by_stem:
+            out.extend(additions_by_stem[stem])
+    return out
 
 
 def complete_context(hits: list[dict], neighbors: dict, query: str | None,

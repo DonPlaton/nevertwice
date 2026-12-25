@@ -46,7 +46,7 @@ from __future__ import annotations
 import json
 import re
 
-__all__ = ["MAX_CHUNK_CHARS", "extract_episodic_chunks"]
+__all__ = ["MAX_CHUNK_CHARS", "extract_episodic_chunks", "extract_episodic_chunks_with_meta"]
 
 #: The size ceiling of one indexed chunk. Retrieval reads a chunk as one unit and the embedding
 #: model truncates at its own limit, so a chunk has to be small enough to be one coherent
@@ -255,6 +255,81 @@ def _split_body(body: str, limit: int) -> list[str]:
     return [p for p in pieces if p]
 
 
+def extract_episodic_chunks_with_meta(
+    transcript: str,
+    session_date: str = "",
+    session_id: str = "",
+    max_chars: int | None = None,
+) -> list[dict]:
+    """Extract dated, role-separated chunks with retrieval-only ``prev_q`` metadata.
+
+    Fixes two boundary defects:
+    - Assistant/system/tool questions never populate ``prev_q`` or enter user ``(re: ...)`` prefixes.
+    - ``assistant``, ``system``, and ``tool_observation`` roles never merge into one chunk.
+    - ``prev_q`` on an assistant reply comes strictly from the immediately preceding topical
+      user/speaker question and is never copied into the assertion text or chained forward.
+    """
+    limit = MAX_CHUNK_CHARS if max_chars is None else int(max_chars)
+    if limit <= 0:
+        return []
+    text = transcript or ""
+    day = str(session_date or "").strip()[:10]
+    if not day:
+        mo = _DATE_IN_TRANSCRIPT_RE.search(text)
+        day = mo.group(1) if mo else "unknown"
+
+    chunks: list[dict] = []
+    buf, buf_kind, buf_role, buf_prev_q = "", "", "", ""
+    prev_user_q = ""
+    for role, body in _turns(text):
+        role_low = role.strip().lower()
+        tool_observation = role == _TOOL_OBSERVATION_ROLE
+        is_system = role_low in _SKIP_ROLES
+        is_assistant = role_low in _ASSISTANT_ROLES
+        kind = "context" if (tool_observation or is_system or is_assistant) else "speaker"
+        role_key = (
+            "tool_observation" if tool_observation
+            else "system" if is_system
+            else "assistant" if is_assistant
+            else "speaker"
+        )
+        # Only genuine user/speaker turns may supply carryover questions.
+        asked = _last_question(body) if kind == "speaker" else ""
+        alias_prev_q = ""
+        if kind == "speaker" and prev_user_q and prev_user_q.lower() not in body.lower():
+            body = f"(re: {prev_user_q}) {body}"
+        elif role_key == "assistant" and prev_user_q:
+            alias_prev_q = prev_user_q
+        # Reset immediately so assistant/system/tool turns never chain prev_q forward.
+        prev_user_q = asked
+
+        if role_key == "speaker":
+            prefix = f"[Date: {day} | Speaker: {role}] "
+        elif tool_observation:
+            prefix = f"[Date: {day}] [Assistant context] [Tool observation; not a user assertion] "
+        elif is_system:
+            prefix = f"[Date: {day}] [Assistant context] [System context] "
+        else:
+            prefix = f"[Date: {day}] [Assistant context] "
+
+        room = limit - len(prefix)
+        if room < 1:
+            continue
+        for piece in _split_body(body, room):
+            item = prefix + piece
+            if (buf and kind == buf_kind and role_key == buf_role
+                    and alias_prev_q == buf_prev_q
+                    and len(buf) + 1 + len(item) <= limit):
+                buf = f"{buf}\n{item}"
+                continue
+            if buf:
+                chunks.append({"text": buf, "role": buf_role, "prev_q": buf_prev_q})
+            buf, buf_kind, buf_role, buf_prev_q = item, kind, role_key, alias_prev_q
+    if buf:
+        chunks.append({"text": buf, "role": buf_role, "prev_q": buf_prev_q})
+    return [c for c in chunks if c["text"].strip()]
+
+
 def extract_episodic_chunks(transcript: str, session_date: str = "", session_id: str = "",
                             max_chars: int | None = None) -> list[str]:
     """The transcript as dated, role-tagged chunks, each at most `max_chars` characters.
@@ -272,53 +347,8 @@ def extract_episodic_chunks(transcript: str, session_date: str = "", session_id:
     Deterministic for the same input: no sets, no dict iteration, no clock. Empty string or no
     parseable turns gives `[]`, never a chunk of pure boilerplate.
     """
-    limit = MAX_CHUNK_CHARS if max_chars is None else int(max_chars)
-    if limit <= 0:
-        return []
-    text = transcript or ""
-    day = str(session_date or "").strip()[:10]
-    if not day:
-        mo = _DATE_IN_TRANSCRIPT_RE.search(text)
-        day = mo.group(1) if mo else "unknown"
+    return [c["text"] for c in extract_episodic_chunks_with_meta(
+        transcript, session_date=session_date, session_id=session_id, max_chars=max_chars)]
 
-    chunks: list[str] = []
-    # A6.7: ONE chronological buffer, flushed whenever the role KIND changes (A6.5's rule).
-    # Chunks therefore come out in transcript order. Keeping the speaker buffer open across
-    # assistant replies (A6.6) reordered the text a reader sees and moved every episode
-    # stem's ordinal by one, which changed S4's chunk boundaries and rankings. Assistant
-    # chunks are still emitted here - the read side (`memory_search`) decides whether a given
-    # query may be answered from them, so both tiers keep their text.
-    buf, buf_kind = "", ""
-    prev_q = ""
-    all_turns = _turns(text)
-    for role, body in all_turns:
-        kind = "context" if role.strip().lower() in _CONTEXT_ROLES else "speaker"
-        #: A6.5: a speaker's answer carries the question it answers. The question is read from
-        #: the turn's ORIGINAL text, before the carryover prefix is added, so a re-issued
-        #: context cannot chain itself forward; and only a SPEAKER turn is prefixed, because a
-        #: question attached to the assistant's own advice would look like the user's words.
-        tool_observation = role == _TOOL_OBSERVATION_ROLE
-        asked = "" if tool_observation else _last_question(body)
-        if kind == "speaker" and prev_q and prev_q.lower() not in body.lower():
-            body = f"(re: {prev_q}) {body}"
-        prev_q = asked
-        prefix = (f"[Date: {day}] [Assistant context] " if kind == "context"
-                  else f"[Date: {day} | Speaker: {role}] ")
-        if tool_observation:
-            prefix += "[Tool observation; not a user assertion] "
-        #: Every piece repeats the role tag: a piece must never be separable from who said it,
-        #: and packing is what decides whether two pieces share a chunk, not the split.
-        room = limit - len(prefix)
-        if room < 1:                 # a limit shorter than the tag cannot hold a tagged chunk
-            continue
-        for piece in _split_body(body, room):
-            item = prefix + piece
-            if buf and kind == buf_kind and len(buf) + 1 + len(item) <= limit:
-                buf = f"{buf}\n{item}"
-                continue
-            if buf:
-                chunks.append(buf)
-            buf, buf_kind = item, kind
-    if buf:
-        chunks.append(buf)
-    return [c for c in chunks if c.strip()]
+
+_ORIG_EXTRACT_EPISODIC_CHUNKS = extract_episodic_chunks

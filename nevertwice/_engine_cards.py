@@ -939,34 +939,51 @@ def _build_episodic_records(body: str, ep_day: str, has_known_day: bool,
                 _ep_source,
                 flags=re.I,
             )
-            _ep_chunks = _episodic.extract_episodic_chunks(
-                _ep_source, session_date=ep_day, session_id=session_id)
+            _chunk_src = _ep_source
         else:
-            _ep_chunks = _episodic.extract_episodic_chunks(
-                body, session_date=ep_day, session_id=session_id)
+            _chunk_src = body
+        if getattr(_episodic, "extract_episodic_chunks", None) is not getattr(
+                _episodic, "_ORIG_EXTRACT_EPISODIC_CHUNKS", None):
+            _ep_chunk_items = [
+                {"text": _c,
+                 "role": ("tool_observation" if "[Tool observation; not a user assertion]" in _c
+                          else "system" if "[System context]" in _c
+                          else "assistant" if "[Assistant context" in _c
+                          else "speaker"),
+                 "prev_q": ""}
+                for _c in _episodic.extract_episodic_chunks(
+                    _chunk_src, session_date=ep_day, session_id=session_id)
+            ]
+        else:
+            _ep_chunk_items = _episodic.extract_episodic_chunks_with_meta(
+                _chunk_src, session_date=ep_day, session_id=session_id)
     except Exception as e:      # noqa: BLE001 - optional tier in all mode; retryable in episodic mode
         if not swallow_errors:
             raise
         log(f"Episodic index skipped ({type(e).__name__}: {e})")
-        _ep_chunks = []
+        _ep_chunk_items = []
     _ep_tail = re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))[-6:] or "sess"
     _ep_records = []
-    for _ep_idx, _ep_chunk in enumerate(_ep_chunks):
+    _compact_tag = _sibling("evidence").ASSISTANT_COMPACT_TAG
+    for _ep_idx, _ep_item in enumerate(_ep_chunk_items):
+        _ep_chunk = _ep_item["text"]
         if not _ep_chunk.strip():
             continue
+        _ep_meta = {"episode_role": _ep_item["role"]}
+        if _ep_item.get("prev_q"):
+            _ep_meta["episode_prev_q"] = _ep_item["prev_q"]
         if _ep_chunk.startswith(f"[Date: {ep_day} | Speaker:"):
             _ep_records.append((
                 f"episode-{ep_day}-{_ep_tail}-{_ep_idx}", "pattern", project,
                 f"Episode {ep_day} {_ep_tail}-{_ep_idx}",
-                redact_secrets(_ep_chunk), "", 0.9))
+                redact_secrets(_ep_chunk), "", 0.9, _ep_meta))
         elif _ep_chunk.startswith(f"[Date: {ep_day}] [Assistant context]"):
-            _compact_tag = _sibling("evidence").ASSISTANT_COMPACT_TAG
             _assistant_desc = redact_secrets(
                 _ep_chunk.replace("[Assistant context]", _compact_tag, 1))
             _ep_records.append((
                 f"episode-{ep_day}-{_ep_tail}-{_ep_idx}", "pattern", project,
                 f"Episode {ep_day} {_ep_tail}-{_ep_idx}",
-                _assistant_desc, "", 0.55))
+                _assistant_desc, "", 0.55, _ep_meta))
     return _ep_records
 
 

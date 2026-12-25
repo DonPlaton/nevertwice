@@ -224,9 +224,41 @@ def _resolve_diversify(diversify: bool | None, k: int, rerank: bool, xrerank: bo
     return True
 
 
+def _resolve_expand_neighbors(expand_neighbors: bool | None) -> bool:
+    """Resolve post-ranking adaptive verified neighbor expansion (A3.2).
+
+    Explicit ``expand_neighbors`` wins; else ``NEVERTWICE_ADAPTIVE_EXPAND`` (1/0/auto).
+    Defaults to ``False`` when called without opting in so existing ``len(hits) <= k``
+    contracts remain untouched; set ``NEVERTWICE_ADAPTIVE_EXPAND=1`` or pass
+    ``expand_neighbors=True`` to enable adaptive expansion.
+    """
+    if expand_neighbors is not None:
+        return bool(expand_neighbors)
+    raw = os.environ.get("NEVERTWICE_ADAPTIVE_EXPAND", "auto").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return False
+
+
+def _resolve_two_pool(two_pool: bool | None) -> bool:
+    """Resolve two-pool assistant retrieval (A3.3).
+
+    Explicit ``two_pool`` wins; else ``NEVERTWICE_TWO_POOL`` (1/0). Default ``False``
+    until enabled for dev ablation or production promotion.
+    """
+    if two_pool is not None:
+        return bool(two_pool)
+    raw = os.environ.get("NEVERTWICE_TWO_POOL", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def search_core(query: str, project: str | None = None, k: int = 10,
                 rerank: bool | None = None, xrerank: bool | None = None,
-                diversify: bool | None = None):
+                diversify: bool | None = None,
+                two_pool: bool | None = None,
+                expand_neighbors: bool | None = None):
     """Rank memory notes for a query - calibrated score fusion of semantic (embedding
     cosine) and lexical (BM25), recurrence-boosted, with a pure-lexical fallback when the
     GPU/Ollama is busy. Returns (results, mode); results is a list of dicts. Shared by the
@@ -258,17 +290,64 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     # exactly the repo-name shapes slug_project rewrites (review 2026-08 C2). Every
     # search surface (CLI, MCP, api.recall) funnels through here.
     project = m.slug_project(project) if project else None
+    use_two_pool = _resolve_two_pool(two_pool)
+    use_expand = _resolve_expand_neighbors(expand_neighbors)
     scoped = [(s, r) for s, r in m.load_embed_cache().items()
               if isinstance(r, dict) and (not project or r.get("project") == project)]
-    eligible = _evidence.select_candidates(scoped, query)
+    non_src = [(s, r) for s, r in scoped if not s.startswith("episode-src-")]
+    assistant_only_store = bool(non_src) and all(
+        _evidence.is_hypothetical_entry(row) for _, row in non_src)
+    assistant_allowed = _evidence.allows_assistant_evidence(query)
+    if use_two_pool and assistant_allowed and not assistant_only_store:
+        eligible = [(s, r) for s, r in non_src if not _evidence.is_hypothetical_entry(r)]
+        assistant_candidates = [(s, r) for s, r in non_src if _evidence.is_assistant_advice_record(r)]
+    else:
+        eligible = _evidence.select_candidates(scoped, query)
+        assistant_candidates = []
     excluded_count = len(scoped) - len(eligible)
     cache = dict(eligible)
+    ctx_cache = dict(scoped) if assistant_candidates else cache
+
     def with_context(hits):
-        non_src = [(s, r) for s, r in scoped if not s.startswith("episode-src-")]
         return m._complete_episode_context(
-            hits, query, project, k, candidates=cache,
-            allow_assistant_fallback=bool(non_src) and all(
-                _evidence.is_hypothetical_entry(row) for _, row in non_src))
+            hits, query, project, k, candidates=ctx_cache,
+            allow_assistant_fallback=assistant_only_store,
+            expand_neighbors=use_expand)
+
+    def _merge_assistant_pool(factual_hits: list[dict], qvec_for_pool) -> list[dict]:
+        if not assistant_candidates:
+            return factual_hits
+        ranked_a = _evidence.rank_assistant_pool(
+            query, assistant_candidates,
+            tokenize=_query_tokens, bm25_fn=m._bm25_scores,
+            qvec=qvec_for_pool, cosine_fn=m.cosine,
+        )
+        if not ranked_a:
+            return factual_hits
+        a_hits = [
+            {"score": round(sc, 3), "ntype": r.get("ntype"),
+             "project": r.get("project"), "title": r.get("title"), "stem": s,
+             "description": r.get("desc", ""), "prevention": r.get("prevention", ""),
+             "low_confidence": True}
+            for s, sc, r in ranked_a
+        ]
+        # Interleave assistant pool first on explicit speech/advice queries so
+        # high-relevance assistant replies are never starved by factual noise.
+        merged: list[dict] = []
+        seen_stems: set[str] = set()
+        ai = fi = 0
+        while len(merged) < k and (ai < len(a_hits) or fi < len(factual_hits)):
+            if ai < len(a_hits):
+                h = a_hits[ai]; ai += 1
+                if h["stem"] not in seen_stems:
+                    merged.append(h); seen_stems.add(h["stem"])
+            if len(merged) >= k:
+                break
+            if fi < len(factual_hits):
+                h = factual_hits[fi]; fi += 1
+                if h["stem"] not in seen_stems:
+                    merged.append(h); seen_stems.add(h["stem"])
+        return merged
 
     cands = [(s, r) for s, r in eligible if isinstance(r.get("vec"), list)]
     if not cands:
@@ -277,6 +356,11 @@ def search_core(query: str, project: str | None = None, k: int = 10,
         # gets recall, not silence. Only fall through to the embed-rebuild hint when
         # lexical also finds nothing.
         lex = _lexical_only(query, project, k, cache, excluded_count=excluded_count)
+        if assistant_candidates:
+            merged_lex = _merge_assistant_pool(m.pair_siblings(lex, attach=True) if lex else [], None)
+            if merged_lex:
+                SEARCH_STATS["recall_degraded"] += 1
+                return with_context(merged_lex), "lexical (no embedder)"
         has_notes = bool(lex) or any(isinstance(r, dict) and (not project or r.get("project") == project)
                                      for r in cache.values())
         SEARCH_STATS["recall_degraded" if has_notes else "recall_empty_store"] += 1
@@ -392,6 +476,8 @@ def search_core(query: str, project: str | None = None, k: int = 10,
         results = _diversify_episodes(paired, k)
     else:
         results = paired[:k]
+    if assistant_candidates:
+        results = _merge_assistant_pool(results, qvec)
     return with_context(results), mode
 
 

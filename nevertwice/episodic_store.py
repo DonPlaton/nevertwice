@@ -447,8 +447,13 @@ def persist(vault: Path, session_id: str, project: str, records: list,
     used = set()
     for rec in records:
         stem, ntype, proj, title, desc, prevention, confidence = rec[:7]
+        extra = rec[7] if len(rec) > 7 and isinstance(rec[7], dict) else {}
         entry = dict(ntype=ntype, project=proj, title=title, desc=desc,
                      prevention=prevention, confidence=confidence, recurrence=1)
+        for opt_key in ("episode_role", "episode_prev_q"):
+            opt_val = extra.get(opt_key)
+            if isinstance(opt_val, str) and opt_val:
+                entry[opt_key] = opt_val
         candidates = [stem, *(s for s in own if s != stem)]
         match = next((s for s in candidates if s in own and s not in used
                       and all(own[s].get(k) == entry.get(k) for k in
@@ -493,6 +498,7 @@ def persist(vault: Path, session_id: str, project: str, records: list,
         entry = {**entry, "episode_source": source}
         result.append((stem, entry["ntype"], entry["project"], entry["title"], entry["desc"],
                        entry["prevention"], entry.get("confidence"),
-                       {k: entry[k] for k in ("episode_source", "recurrence", "resolved", "episode_context")
+                       {k: entry[k] for k in ("episode_source", "recurrence", "resolved",
+                                              "episode_context", "episode_role", "episode_prev_q")
                         if k in entry}))
     return result
