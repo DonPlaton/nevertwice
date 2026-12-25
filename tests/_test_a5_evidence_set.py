@@ -222,6 +222,76 @@ class D4TemporalQueryParser(unittest.TestCase):
             )
             self.assertTrue(any(h["stem"] == "episode-unknown-s5-0" for h in hits_all))
 
+    def test_temporal_boost_stays_per_pool_when_combined_with_two_pool(self):
+        vault = make_sandbox(m, offline=True)
+        recs = [
+            ("episode-2023-05-10-u-0", "pattern", PROJECT, "User fact",
+             "[Date: 2023-05-10 | Speaker: user] On 2023-05-10 I painted the shed door blue.",
+             "", 0.9, {"vec": [1.0, 0.0]}),
+            ("episode-2023-05-10-a-0", "pattern", PROJECT, "Assistant suggestion",
+             f"[Date: 2023-05-10] {evidence.ASSISTANT_COMPACT_TAG} On 2023-05-10 try painting the shed door sage green.",
+             "", 0.55, {"vec": [1.0, 0.0]}),
+        ]
+        saved = episodic_store.persist(vault, "tp-temp-sess", PROJECT, recs, {})
+        with patch.dict(os.environ, {"NEVERTWICE_TELEMETRY_READONLY": "1"}), \
+                patch.object(m, "embed_text", return_value=[1.0, 0.0]), \
+                patch.object(m, "embed_cache_usable", return_value=True), \
+                patch.object(m, "embedder_available", return_value=True):
+            m.register_note_text(saved)
+            # Attach vectors directly to cache entries for hybrid execution.
+            cache = m.load_embed_cache()
+            for stem in cache:
+                cache[stem]["vec"] = [1.0, 0.0]
+            m.save_embed_cache(cache)
+            hits, mode = search.search_core(
+                "What did you suggest about painting the shed door on 2023-05-10?",
+                PROJECT, k=2, rerank=False, xrerank=False,
+                two_pool=True, temporal_parse=True, question_date="2023-06-01",
+            )
+            self.assertTrue(mode.startswith("hybrid"), mode)
+            self.assertEqual(len(hits), 2)
+            # Assistant pool stays interleaved FIRST even though factual hit has higher raw score
+            # + temporal boost (never sorting uncalibrated R_A against factual 0..1 scores).
+            self.assertEqual(hits[0]["stem"], "episode-2023-05-10-a-0")
+            self.assertEqual(hits[1]["stem"], "episode-2023-05-10-u-0")
+
+    def test_hybrid_duration_query_finds_endpoints_in_pre_cut_pool(self):
+        vault = make_sandbox(m, offline=True)
+        recs = [
+            ("episode-2023-01-05-e1-0", "pattern", PROJECT, "Start",
+             "[Date: 2023-01-05 | Speaker: user] Began marathon prep plan on 2023-01-05.", "", 0.9),
+            ("episode-2023-03-01-e2-0", "pattern", PROJECT, "Mid A",
+             "[Date: 2023-03-01 | Speaker: user] Marathon prep plan shoes check.", "", 0.9),
+            ("episode-2023-03-02-e3-0", "pattern", PROJECT, "Mid B",
+             "[Date: 2023-03-02 | Speaker: user] Marathon prep plan pacing check.", "", 0.9),
+            ("episode-2023-06-30-e4-0", "pattern", PROJECT, "End",
+             "[Date: 2023-06-30 | Speaker: user] Finished marathon prep plan on 2023-06-30.", "", 0.9),
+        ]
+        saved = episodic_store.persist(vault, "hyb-dur-sess", PROJECT, recs, {})
+        vecs = {
+            "episode-2023-01-05-e1-0": [0.70, 0.71],  # lower cosine -> outside raw top-2!
+            "episode-2023-03-01-e2-0": [0.99, 0.14],  # highest cosine
+            "episode-2023-03-02-e3-0": [0.98, 0.20],  # 2nd highest cosine
+            "episode-2023-06-30-e4-0": [0.71, 0.70],  # lower cosine -> outside raw top-2!
+        }
+        with patch.dict(os.environ, {"NEVERTWICE_TELEMETRY_READONLY": "1"}), \
+                patch.object(m, "embed_text", return_value=[1.0, 0.0]), \
+                patch.object(m, "embed_cache_usable", return_value=True), \
+                patch.object(m, "embedder_available", return_value=True):
+            m.register_note_text(saved)
+            cache = m.load_embed_cache()
+            for stem, v in vecs.items():
+                cache[stem]["vec"] = v
+            m.save_embed_cache(cache)
+            hits, mode = search.search_core(
+                "How many days between 2023-01-05 and 2023-06-30 for marathon prep plan?",
+                PROJECT, k=2, rerank=False, xrerank=False,
+                temporal_parse=True, question_date="2023-07-01",
+            )
+            self.assertTrue(mode.startswith("hybrid"), mode)
+            stems = {h["stem"] for h in hits}
+            self.assertEqual(stems, {"episode-2023-01-05-e1-0", "episode-2023-06-30-e4-0"})
+
 
 class D5GuardedRareTermBridge(unittest.TestCase):
     def _seed_corpus(self, vault, *, assistant_anchor: bool = False):

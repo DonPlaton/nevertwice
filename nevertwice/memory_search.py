@@ -460,8 +460,6 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     ctx_cache = dict(scoped) if assistant_candidates else cache
 
     def with_context(hits):
-        if use_temporal and parsed_tq is not None:
-            hits = _apply_temporal_boost_and_endpoints(hits, parsed_tq, max(k, len(hits)), ctx_cache)
         if use_bridge:
             hits = _guarded_rare_bridge(hits, authoritative_scoped, query)
         return m._complete_episode_context(
@@ -615,7 +613,7 @@ def search_core(query: str, project: str | None = None, k: int = 10,
     #   so `(xrerank=True, diversify=True)` governs the final top-k cleanly.
     if xrerank and len(paired) > 1:                 # trained cross-encoder wins if both set
         results = paired[:pool]
-        ce_limit = len(results) if use_diversify else k
+        ce_limit = len(results) if (use_diversify or use_temporal) else k
         reordered = _ce.reorder(query, results, ce_limit)
         SEARCH_STATS["xrerank_calls"] += 1
         if getattr(_ce, "last_fallback", lambda: False)():
@@ -623,17 +621,24 @@ def search_core(query: str, project: str | None = None, k: int = 10,
             mode += " (xrerank_fallback)"
         else:
             mode += " + xrerank"
-        results = _diversify_episodes(reordered, k) if use_diversify else reordered[:k]
+        pre_cut = _diversify_episodes(reordered, len(reordered)) if use_diversify else reordered
     elif rerank and len(paired) > 1:
         results = paired[:pool]
-        reordered = m.rerank_notes(query, results, k=(len(results) if use_diversify else k), project=project)
+        rerank_limit = len(results) if (use_diversify or use_temporal) else k
+        reordered = m.rerank_notes(query, results, k=rerank_limit, project=project)
         SEARCH_STATS["rerank_calls"] += 1
         mode += " + rerank"
-        results = _diversify_episodes(reordered, k) if use_diversify else reordered[:k]
+        pre_cut = _diversify_episodes(reordered, len(reordered)) if use_diversify else reordered
     elif use_diversify:
-        results = _diversify_episodes(paired, k)
+        pre_cut = _diversify_episodes(paired, len(paired))
     else:
-        results = paired[:k]
+        pre_cut = paired
+    if use_temporal and parsed_tq is not None:
+        # Apply temporal boost/endpoints strictly on the pre-cut factual pool
+        # BEFORE merging the uncalibrated R_A assistant pool.
+        results = _apply_temporal_boost_and_endpoints(pre_cut, parsed_tq, k, ctx_cache)
+    else:
+        results = pre_cut[:k]
     if assistant_candidates:
         results = _merge_assistant_pool(results, qvec)
     return with_context(results), mode
