@@ -476,6 +476,138 @@ class ResidentRerankerTests(unittest.TestCase):
             out = ce.reorder("alpha", items, 2)
         self.assertEqual([r["stem"] for r in out], ["note-1", "note-2"])
 
+    def test_module_identity_matches_memory_search(self):
+        self.assertIs(ms._ce, ce)
+        self.assertIs(ms._ce._default_worker, ce._default_worker)
+
+    def test_lock_contention_timeout_does_not_block(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_loader(model_name, device, max_len):
+            return _make_bundle(dev="cpu")
+
+        def slow_scorer(bundle, query, passages, batch_size, max_len):
+            started.set()
+            release.wait(timeout=2.0)
+            return [1.0 for _ in passages]
+
+        worker = ce.ResidentReranker(loader=fake_loader, scorer=slow_scorer, request_timeout_s=1.5, idle_timeout_s=0)
+        holder_err: list[BaseException] = []
+
+        def holder():
+            try:
+                worker.score("q", ["a", "b"], timeout_s=1.5)
+            except BaseException as exc:  # noqa: BLE001
+                holder_err.append(exc)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        try:
+            self.assertTrue(started.wait(timeout=2.0))
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                worker.score("q", ["a", "b"], timeout_s=0.1)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.35, f"lock-wait timeout blocked for {elapsed:.3f}s")
+            self.assertEqual(worker.stats()["timeouts"], 1)
+        finally:
+            release.set()
+            t.join(timeout=3.0)
+            worker.close()
+        self.assertEqual(holder_err, [])
+
+    def test_post_timeout_late_load_does_not_resurrect_global_state(self):
+        load_release = threading.Event()
+        load_finished = threading.Event()
+
+        def slow_load_standalone(model_name=None, device=None, max_len=None):
+            load_release.wait(timeout=2.0)
+            try:
+                return _make_bundle(dev="cpu")
+            finally:
+                load_finished.set()
+
+        with patch.object(ce, "_load_standalone", side_effect=slow_load_standalone):
+            ce.close()
+            with self.assertRaises(TimeoutError):
+                ce.rerank_scores("q", ["a", "b"], timeout_s=0.08)
+            load_release.set()
+            self.assertTrue(load_finished.wait(timeout=2.0))
+            time.sleep(0.05)
+            self.assertFalse(ce.worker_stats()["loaded"])
+            self.assertNotIn("model", ce._state)
+            self.assertNotIn("tok", ce._state)
+
+    def test_load_succeeds_then_scorer_raises_clears_state(self):
+        unloads = 0
+
+        def fake_loader(model_name, device, max_len):
+            return _make_bundle(dev="cpu")
+
+        def failing_scorer(bundle, query, passages, batch_size, max_len):
+            raise RuntimeError("scorer boom")
+
+        def on_unload():
+            nonlocal unloads
+            unloads += 1
+
+        worker = ce.ResidentReranker(loader=fake_loader, scorer=failing_scorer, on_unload=on_unload, idle_timeout_s=0)
+        try:
+            with self.assertRaises(RuntimeError):
+                worker.score("q", ["a", "b"])
+            self.assertFalse(worker.is_loaded())
+            self.assertEqual(worker.stats()["loads"], 0)
+            self.assertEqual(worker.stats()["errors"], 1)
+            self.assertEqual(unloads, 1)
+        finally:
+            worker.close()
+
+    def test_concurrent_fallback_isolation_and_exact_counter(self):
+        items = _items(3)
+        start_fb = ce.fallback_count()
+        fail_threads = 10
+        ok_threads = 10
+        barrier = threading.Barrier(fail_threads + ok_threads)
+        results: list[tuple[bool, bool, str | None]] = []
+        guard = threading.Lock()
+
+        def fake_scores(query, passages):
+            if query.startswith("FAIL:"):
+                raise RuntimeError(f"boom-{query}")
+            time.sleep(0.01)
+            return [0.1, 0.9, 0.3]
+
+        def run_one(should_fail: bool, idx: int):
+            q = f"{'FAIL' if should_fail else 'OK'}:{idx}"
+            barrier.wait(timeout=5.0)
+            ce.reorder(q, items, 2)
+            # Yield briefly so competing threads run reorder() before we inspect thread-local state.
+            time.sleep(0.02)
+            with guard:
+                results.append((should_fail, ce.last_fallback(), ce.last_error()))
+
+        threads = [
+            threading.Thread(target=run_one, args=(i < fail_threads, i))
+            for i in range(fail_threads + ok_threads)
+        ]
+        with patch.object(ce, "rerank_scores", side_effect=fake_scores), \
+             patch.object(ce.sys, "stderr", io.StringIO()):
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+        self.assertEqual(len(results), fail_threads + ok_threads)
+        self.assertEqual(ce.fallback_count() - start_fb, fail_threads)
+        for should_fail, got_fb, got_err in results:
+            if should_fail:
+                self.assertTrue(got_fb)
+                self.assertIn("RuntimeError", got_err or "")
+            else:
+                self.assertFalse(got_fb)
+                self.assertIsNone(got_err)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

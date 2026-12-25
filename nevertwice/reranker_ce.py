@@ -61,6 +61,10 @@ DEFAULT_REQUEST_TIMEOUT_S = _parse_float_env("NEVERTWICE_XRERANK_TIMEOUT_S", 30.
 DEFAULT_IDLE_TIMEOUT_S = _parse_float_env("NEVERTWICE_XRERANK_IDLE_S", 300.0, minimum=0.0)
 _CUDA_DEVICE_RE = re.compile(r"^cuda(?::\d+)?$")
 
+_state_lock = threading.Lock()
+_fallback_lock = threading.Lock()
+_fallback_tls = threading.local()
+
 _state: dict = {
     "last_fallback": False,
     "last_error": None,
@@ -69,26 +73,30 @@ _state: dict = {
 
 
 def last_fallback() -> bool:
-    """True when the most recent ``reorder()`` degraded to input order without scoring."""
-    return bool(_state.get("last_fallback", False))
+    """True when this thread's most recent ``reorder()`` degraded without scoring."""
+    return bool(getattr(_fallback_tls, "last_fallback", False))
 
 
 def last_error() -> str | None:
-    """Error string from the most recent fallback ``reorder()``, or None when healthy."""
-    return _state.get("last_error")
+    """Error string from this thread's most recent fallback ``reorder()``, or None."""
+    return getattr(_fallback_tls, "last_error", None)
 
 
 def fallback_count() -> int:
-    """Cumulative count of ``reorder()`` fallbacks in this process."""
-    return int(_state.get("fallback_count", 0))
+    """Cumulative count of ``reorder()`` fallbacks across all threads in this process."""
+    with _fallback_lock:
+        return int(_state.get("fallback_count", 0))
 
 
 def _record_fallback(exc_or_msg: BaseException | str) -> None:
     msg = (f"{type(exc_or_msg).__name__}: {exc_or_msg}"
            if isinstance(exc_or_msg, BaseException) else str(exc_or_msg))
-    _state["last_fallback"] = True
-    _state["last_error"] = msg
-    _state["fallback_count"] = int(_state.get("fallback_count", 0)) + 1
+    _fallback_tls.last_fallback = True
+    _fallback_tls.last_error = msg
+    with _fallback_lock:
+        _state["last_fallback"] = True
+        _state["last_error"] = msg
+        _state["fallback_count"] = int(_state.get("fallback_count", 0)) + 1
     try:
         sys.stderr.write(f"[nevertwice] cross-encoder fallback: {msg}\n")
     except Exception:                    # noqa: BLE001 - stderr failure must not break recall
@@ -96,8 +104,18 @@ def _record_fallback(exc_or_msg: BaseException | str) -> None:
 
 
 def _clear_state_bundle() -> None:
-    for key in ("tok", "model", "dev", "torch", "_config"):
-        _state.pop(key, None)
+    with _state_lock:
+        for key in ("tok", "model", "dev", "torch", "_config"):
+            _state.pop(key, None)
+
+
+def _commit_state_bundle(bundle: dict) -> None:
+    if not isinstance(bundle, dict) or bundle is _state:
+        return
+    with _state_lock:
+        for key in ("tok", "model", "dev", "torch", "_config"):
+            if key in bundle:
+                _state[key] = bundle[key]
 
 
 def _model_cached() -> bool:
@@ -268,10 +286,28 @@ def _load(model_name: str | None = None, device: str | None = None, max_len: int
     target_max_len = MAX_LEN if max_len is None else max_len
     req_dev = _requested_device(device)
     cfg = (target_model, target_max_len, req_dev)
-    if "model" in _state and _state.get("_config") == cfg:
+    with _state_lock:
+        if "model" in _state and _state.get("_config") == cfg:
+            return _state
+        if "model" in _state:
+            for key in ("tok", "model", "dev", "torch", "_config"):
+                _state.pop(key, None)
+    bundle = _load_standalone(target_model, req_dev, target_max_len)
+    with _state_lock:
+        _state.update(bundle)
         return _state
-    if "model" in _state:
-        _clear_state_bundle()
+
+
+_ORIGINAL_LOAD = _load
+
+
+def _load_standalone(model_name: str | None = None, device: str | None = None,
+                     max_len: int | None = None) -> dict:
+    """Load tokenizer + cross-encoder into a standalone bundle dict (no global mutation)."""
+    target_model = MODEL if model_name is None else model_name
+    target_max_len = MAX_LEN if max_len is None else max_len
+    req_dev = _requested_device(device)
+    cfg = (target_model, target_max_len, req_dev)
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
     dev = _resolve_device(req_dev, cuda_available=bool(torch.cuda.is_available()))
@@ -283,7 +319,7 @@ def _load(model_name: str | None = None, device: str | None = None, max_len: int
     except TypeError:
         model = AutoModelForSequenceClassification.from_pretrained(target_model, torch_dtype=dtype)
     model = model.to(dev).eval()
-    _state.update(tok=tok, model=model, dev=dev, torch=torch, _config=cfg)
+    bundle = {"tok": tok, "model": model, "dev": dev, "torch": torch, "_config": cfg}
     if not use_cuda:
         # `enabled()` keeps auto off for a CPU-only torch build, but a CUDA build on a box with
         # no visible GPU reaches here, and so does an explicit NEVERTWICE_XRERANK=1. Measured
@@ -294,7 +330,7 @@ def _load(model_name: str | None = None, device: str | None = None, max_len: int
             "[nevertwice] cross-encoder reranking is running on the CPU: measured ~8.9 s per "
             "query at the default pool against ~37 ms on a GPU. Set NEVERTWICE_XRERANK=0 to "
             "turn it off.\n")
-    return _state
+    return bundle
 
 
 class ResidentReranker:
@@ -319,6 +355,7 @@ class ResidentReranker:
         idle_timeout_s: float | None = None,
         loader=None,
         scorer=None,
+        on_load=None,
         on_unload=None,
     ):
         self._model = model
@@ -328,9 +365,11 @@ class ResidentReranker:
         self._idle_timeout_s = idle_timeout_s
         self._loader = loader
         self._scorer = scorer
+        self._on_load = on_load
         self._on_unload = on_unload
 
         self._lock = threading.Lock()
+        self._stats_lock = threading.Lock()
         self._bundle: dict | None = None
         self._config: tuple | None = None
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
@@ -345,6 +384,10 @@ class ResidentReranker:
             "closes": 0,
             "idle_closes": 0,
         }
+
+    def _inc_stat(self, key: str) -> None:
+        with self._stats_lock:
+            self._stats[key] = int(self._stats.get(key, 0)) + 1
 
     def _effective_config(self) -> tuple[str, int, str]:
         target_model = MODEL if self._model is None else self._model
@@ -371,11 +414,11 @@ class ResidentReranker:
         return self._bundle is not None
 
     def stats(self) -> dict:
-        with self._lock:
+        with self._stats_lock:
             snap = dict(self._stats)
-            bundle = self._bundle
-            cfg = self._config
-            gen = self._generation
+        bundle = self._bundle
+        cfg = self._config
+        gen = self._generation
         snap.update({
             "loaded": bundle is not None,
             "device": bundle.get("dev") if isinstance(bundle, dict) else None,
@@ -420,7 +463,7 @@ class ResidentReranker:
             self._config = None
             self._executor = None
             self._generation += 1
-            self._stats["idle_closes"] += 1
+            self._inc_stat("idle_closes")
             if self._on_unload is not None:
                 self._on_unload()
         finally:
@@ -439,7 +482,7 @@ class ResidentReranker:
             self._executor = None
             if had_state:
                 self._generation += 1
-                self._stats["closes"] += 1
+                self._inc_stat("closes")
             if self._on_unload is not None:
                 self._on_unload()
         if had_state:
@@ -455,8 +498,8 @@ class ResidentReranker:
         timeout = self._effective_request_timeout(timeout_s)
         deadline = time.monotonic() + timeout
         if not self._lock.acquire(timeout=timeout):
-            with self._lock:
-                self._stats["timeouts"] += 1
+            # Dedicated stats lock: never block on self._lock after acquiring it timed out.
+            self._inc_stat("timeouts")
             raise TimeoutError(f"cross-encoder worker busy (timed out after {timeout:.3f}s)")
 
         stale_bundle = stale_executor = None
@@ -478,7 +521,7 @@ class ResidentReranker:
                     max_workers=1, thread_name_prefix="nevertwice-ce"
                 )
             executor = self._executor
-            loader = self._loader or _load
+            loader = self._loader or _load_standalone
             scorer = self._scorer or _score_with_bundle
             need_load = self._bundle is None
             existing_bundle = self._bundle
@@ -495,14 +538,14 @@ class ResidentReranker:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                self._stats["timeouts"] += 1
+                self._inc_stat("timeouts")
                 raise TimeoutError(f"cross-encoder request timed out after {timeout:.3f}s")
 
             fut = executor.submit(_task)
             try:
                 bundle, loaded_now, scores = fut.result(timeout=remaining)
             except concurrent.futures.TimeoutError as exc:
-                self._stats["timeouts"] += 1
+                self._inc_stat("timeouts")
                 tainted_executor = self._executor
                 self._bundle = None
                 self._config = None
@@ -512,18 +555,22 @@ class ResidentReranker:
                     self._on_unload()
                 raise TimeoutError(f"cross-encoder request timed out after {timeout:.3f}s") from exc
             except Exception:
-                self._stats["errors"] += 1
+                self._inc_stat("errors")
                 if need_load:
                     self._bundle = None
                     self._config = None
+                    if self._on_unload is not None:
+                        self._on_unload()
                 raise
 
             if loaded_now:
                 self._bundle = bundle
                 self._config = cfg
                 self._generation += 1
-                self._stats["loads"] += 1
-            self._stats["calls"] += 1
+                self._inc_stat("loads")
+                if self._on_load is not None:
+                    self._on_load(bundle)
+            self._inc_stat("calls")
             self._last_used = time.monotonic()
             self._schedule_idle_timer_locked()
             return list(scores)
@@ -536,12 +583,17 @@ class ResidentReranker:
 
 
 def _default_loader(model_name: str, device: str, max_len: int):
+    # Use standalone load in production so a timed-out detached load cannot resurrect global _state;
+    # honor patched ce._load when tests replace it.
+    if _load is _ORIGINAL_LOAD:
+        return _load_standalone(model_name, device, max_len)
     return _load(model_name, device, max_len)
 
 
 _default_worker = ResidentReranker(
     loader=_default_loader,
     scorer=_score_with_bundle,
+    on_load=_commit_state_bundle,
     on_unload=_clear_state_bundle,
 )
 
@@ -591,8 +643,8 @@ def reorder(query: str, results: list[dict], k: int,
     fails, times out, returns non-finite values, or scores don't line up, the input
     order is preserved (truncated to k), ``last_fallback()`` is True, ``last_error()``
     records the cause, ``fallback_count()`` increments, and a diagnostic is emitted."""
-    _state["last_fallback"] = False
-    _state["last_error"] = None
+    _fallback_tls.last_fallback = False
+    _fallback_tls.last_error = None
     if not results or len(results) <= 1:
         return results[:k]
     passages = [_note_text(r) for r in results]

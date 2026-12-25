@@ -27,10 +27,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 try:
     from . import memory_hook as m
     from . import evidence as _evidence
+    from . import reranker_ce as _ce  # opt-in trained cross-encoder (lazy heavy deps)
 except ImportError:                 # run as a script, not as a package
     import memory_hook as m
     import evidence as _evidence
-import reranker_ce as _ce          # opt-in trained cross-encoder (lazy heavy deps)
+    import reranker_ce as _ce       # opt-in trained cross-encoder (lazy heavy deps)
 
 # Adaptive abstention lives in the core (memory_hook._low_confidence) so the CLI and the
 # SessionStart/per-prompt hook gate identically (DRY). CONFIDENT_SIM kept as the absolute-floor
