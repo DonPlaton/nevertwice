@@ -21,7 +21,7 @@ from . import episodic, episodic_store, store_state, temporal
 
 _STATUS = re.compile(r" \[relationship status: single\]")
 _AGENCY = re.compile(r"I \([A-Za-z0-9_-]+; [A-Za-z0-9_-]+ has not chosen or considered this agency\) ")
-_PROTECTED = (Path("D:/Obsidian/Claude_Memory"), Path("D:/Nevertwice_Conservation/2026-09-25"))
+_PROTECTED: tuple[Path, ...] = ()
 
 
 def _suspect(text: str) -> bool:

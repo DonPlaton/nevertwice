@@ -255,19 +255,27 @@ def _resolve_two_pool(two_pool: bool | None) -> bool:
 
 
 def _resolve_temporal_parse(temporal_parse: bool | None) -> bool:
-    """Resolve read-time temporal query parsing (D4). Defaults to ``True`` (``0`` opts out)."""
+    """Resolve read-time temporal query parsing (D4).
+
+    Experimental opt-in (defaults to ``False`` in ``3.3.0`` pending standalone ``4.0.0``
+    confirmation); set ``NEVERTWICE_TEMPORAL_PARSE=1`` to enable.
+    """
     if temporal_parse is not None:
         return bool(temporal_parse)
-    raw = os.environ.get("NEVERTWICE_TEMPORAL_PARSE", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    raw = os.environ.get("NEVERTWICE_TEMPORAL_PARSE", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _resolve_rare_bridge(rare_bridge: bool | None) -> bool:
-    """Resolve guarded 1-hop rare-term bridge (D5). Defaults to ``True`` (``0`` opts out)."""
+    """Resolve guarded 1-hop rare-term bridge (D5).
+
+    Experimental opt-in (defaults to ``False`` in ``3.3.0`` pending standalone ``4.0.0``
+    confirmation); set ``NEVERTWICE_RARE_BRIDGE=1`` to enable.
+    """
     if rare_bridge is not None:
         return bool(rare_bridge)
-    raw = os.environ.get("NEVERTWICE_RARE_BRIDGE", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    raw = os.environ.get("NEVERTWICE_RARE_BRIDGE", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _entity_tokens(text: str) -> set[str]:
