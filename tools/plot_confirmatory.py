@@ -324,7 +324,7 @@ def build_v5_hero_svg(summary: dict) -> str:
         '<rect x="488" y="72" width="448" height="230" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>',
         '<text x="504" y="96" font-size="13" font-weight="700" fill="#f0f6fc" '
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
-        'BEAM 128k (20 untouched clusters, equal weight)</text>',
+        'BEAM 128k (20 clusters, secondary eval, equal weight)</text>',
         '<text x="504" y="112" font-size="10" fill="#8b949e" '
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
         'Exact sign-flip Holm m=3: +20.0 pp vs Mem0-raw &amp; LangMem (p=2.3e-5)</text>',
@@ -346,14 +346,14 @@ def build_v5_hero_svg(summary: dict) -> str:
         '<rect x="24" y="318" width="912" height="122" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>',
         '<text x="40" y="340" font-size="13" font-weight="700" fill="#f0f6fc" '
         'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
-        'A6 Interleaved Executable Coding (N=60 repos, mean 2a+2b total tokens — lower is better; 0 BAD_JSON)</text>',
+        'A6 Interleaved Executable Coding (c83549f, N=60 repos, mean 2a+2b total tokens — lower is better; 0 BAD_JSON)</text>',
     ]
     c_items = [
-        ("static-AST-only", a6["static-AST-only"], "#3fb950", "60/60 · 22.4 ms"),
-        ("combined+guards", a6["combined+fixed_guards"], "#2ea043", "59/60 · 0 rep · 2 fp§"),
-        ("Graphify 0.9.132", a6["Graphify-0.9.132-code-only"], "#58a6ff", "60/60 · 3 rep · 1496 ms"),
-        ("episodic-only", a6["episodic-only"], "#d29922", "59/59 · 0-LLM"),
-        ("Stateless", a6["Stateless"], "#f85149", "58/60 · baseline"),
+        ("static-AST-only", a6["static-AST-only"], "#3fb950", "60/60, 60/60 · 22.4 ms"),
+        ("combined+guards", a6["combined+fixed_guards"], "#2ea043", "59/60, 60/60 · 0 rep · 2 fp§"),
+        ("Graphify 0.9.132", a6["Graphify-0.9.132-code-only"], "#58a6ff", "60/60, 60/60 · 3 rep · 1496 ms"),
+        ("episodic-only", a6["episodic-only"], "#d29922", "59/60, 59/60 · 0-LLM"),
+        ("Stateless", a6["Stateless"], "#f85149", "58/60, 60/60 · baseline"),
     ]
     max_tok = max(d["mean_total_tokens_2a_plus_2b"] for _, d, _, _ in c_items) * 1.05
     yy = 352

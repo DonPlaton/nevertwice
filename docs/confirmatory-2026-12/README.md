@@ -211,11 +211,12 @@ All coding arms used `json_mode=True` (`0` `BAD_JSON`), `0` `reasoning_tokens`, 
 
 Generated strictly from [summary.json](summary.json) (verify offline with `python tools/verify_confirmatory_bundle.py`; regenerate charts with `python tools/plot_confirmatory.py`). **No SOTA claims.** Separate tables keep 0-LLM-write CPU parity, GPU/LLM-write, Native CLI, and executable coding strictly apart.
 
-- **Benchmarked HEAD:** `e32c1a112d31a76c8778ed15ad960c5cb5a60816` (`NeverTwice-v4-CPU` / `NeverTwice-v4-CE`); frozen pre-A3 date-fixed baseline `NeverTwice-B0-A1-d1m1` at `c75e7516f0a22c1092889c2e96ec99507ee3336b`.
-- **Post-benchmark bugfix (`2bc5b4e`, disclosed):** All V5 H2H (`LME-S N=250 + 14 _abs`), BEAM 128k (`20` clusters), and A6 coding (`N=60`) numbers below were measured on frozen `e32c1a1`. Post-benchmark commit `2bc5b4e` fixes 4 defects in `nevertwice/memory_search.py` surfaced by full `pytest`: (a) `_apply_temporal_boost_and_endpoints` re-sorted by pre-CE/pre-diversify hybrid `score` even on non-temporal queries (so `e32c1a1`'s `v4-CPU 80.40%` ran non-temporal queries in score order rather than session-diversified order, and `v4-CE 73.20%` had `_ce.reorder` overwritten by hybrid `score` + `RERANK_POOL=15` truncation), (b) `KeyError: 'score'` on scoreless reranked hits, (c) `_guarded_rare_bridge` re-injecting already-folded `earlier` siblings, and (d) `use_two_pool` omitting `assistant_candidates` from hybrid `_low_confidence`. Paid V5 H2H has **not** been re-run on `2bc5b4e`.
+- **Benchmarked HEADs:** `e32c1a112d31a76c8778ed15ad960c5cb5a60816` (H2H `NeverTwice-v4-CPU` / `NeverTwice-v4-CE` and BEAM 128k); frozen pre-A3 date-fixed baseline `NeverTwice-B0-A1-d1m1` at `c75e7516f0a22c1092889c2e96ec99507ee3336b`; **A6 interleaved coding (`Table 4`)** pinned to **`c83549f3511f7f24bd21cb5e486571e1b6eabb0c`** (`PREREG-V5-CODING.json`, completed before `e32c1a1`).
+- **Post-benchmark bugfix (`2bc5b4e`, disclosed):** All V5 H2H (`LME-S N=250 + 14 _abs`) and BEAM 128k (`20` clusters) numbers below were measured on frozen `e32c1a1` (A6 coding on `c83549f`). Post-benchmark commit `2bc5b4e` fixes 4 defects in `nevertwice/memory_search.py` surfaced by full `pytest`: (a) `_apply_temporal_boost_and_endpoints` re-sorted by pre-CE/pre-diversify hybrid `score` even on non-temporal queries (so `e32c1a1`'s `v4-CPU 80.40%` ran non-temporal queries in score order rather than session-diversified order, and `v4-CE 73.20%` had a pre-CE `RERANK_POOL=15` cut followed by `_apply_temporal_boost_and_endpoints` overwriting CE's primary ranking with hybrid `score` on non-temporal queries), (b) `KeyError: 'score'` on scoreless reranked hits, (c) `_guarded_rare_bridge` re-injecting already-folded `earlier` siblings, and (d) `use_two_pool` omitting `assistant_candidates` from hybrid `_low_confidence`. Paid V5 H2H has **not** been re-run on `2bc5b4e`; neither corrected arm inherits frozen `e32c1a1` percentages.
 - **Frozen protocol:** `PREREG-V5-H2H.json` SHA-256 `fb8b0c898d7e89bca67ee0a7585517c4eadec5c51ec4498db6064de7dc13bf06`; split manifest SHA-256 `9f392c31a77a02d7f81c3173a2a88c0c836dc6251bce7e20cf69078955025c7a`.
 - **Model, embedder & spend:** `opencode-go/deepseek-v4.1-flash` (`temperature=0`, `thinking=disabled`, `max_reasoning_tokens=0` across all `24,923` logged calls: `16,448/16,451` LME, `4,000/4,002` BEAM, `4,155/4,470` proxy incl. retried `429`s; `0` empty completions). Shared offline `BAAI/bge-m3` (`1024d`, `max_length=2048`). Reconciled OpenCode Go allowance USD: **`$4.704248`** (`LME $2.380688` + `BEAM $0.285712` + `Proxy $2.037848`; **NeverTwice write USD = `$0.00`**). Local RTX 5090 compute is unbilled in API USD.
-- **Exposure disclosure:** LongMemEval-S is **Tier-2 cleaned-campaign-held-out** (`N=250` answerable + `14 _abs`; Tier-3 note: the 2026-09 uncleaned `head_to_head_s.json` predated `longmemeval_s_cleaned.json`). **BEAM 128k** (`20` conversations) is untouched secondary external confirmation.
+- **Hardware & fallback clarification:** `"CPU parity"` in Table 1 means **cross-encoder-disabled (`CE=0`)** retrieval sharing local **CUDA FP16 `BAAI/bge-m3`** embeddings (not CPU-only embedding inference). On LME-S, `NeverTwice-v4-CPU` hit `4` lexical fallbacks and `NeverTwice-B0-A1-d1m1` hit `2` lexical fallbacks.
+- **Exposure disclosure:** LongMemEval-S is **Tier-2 cleaned-campaign-held-out** (`N=250` answerable + `14 _abs`), with **all `264/264` selected question IDs overlapping the historical uncleaned `longmemeval_s.json` benchmark** (`research/results/head_to_head_s.json`, 2026-09). **BEAM 128k** (`20` conversations) is untouched **secondary external evaluation** (see protocol deviations below).
 
 ![Data-driven V5 confirmatory chart generated from summary.json showing LongMemEval-S Tier-2 N=250, BEAM 128k 20-cluster accuracy, and A6 interleaved executable coding tokens](v5-confirmatory-hero.svg)
 
@@ -239,19 +240,22 @@ Generated strictly from [summary.json](summary.json) (verify offline with `pytho
 
 ### V5 Table 2 — Separate GPU / LLM-Write Class (`m=1` full `N=250` + Nested Descriptive Slices)
 
-| Arm | Class | Slice | Accuracy | `_abs` | `p50` ret ms | Write USD (Go) |
-|---|---|---:|---:|---:|---:|---:|
-| `NeverTwice-v4-CE`† | GPU `ResidentReranker` (`0`-LLM) | `N=250` | **183/250 (73.20%)** | **14/14 (100.00%)** | 191.54 | **$0.00** |
-| `ClaudeCode-memory-matched` | Synthetic `MEMORY.md` (LLM-write) | `N=250` | 107/250 (42.80%) | 13/14 (92.86%) | 0.62 | **$2.1119** |
-| `Mem0-v2.2-infer` | LLM-write (`4`/type nested) | `N=24` | 21/24 (87.50%) | — | 172.71 | **$0.6442** |
-| `Graphiti-1.0.1` | FalkorDB+LLM (capped at `$1.50`) | `N=3` | 2/3 (66.67%) | — | 151.86 | **$1.3936** |
+| Arm | Class | Slice | Accuracy | `_abs` | `p50` ret ms | Write USD (Go) | End-to-End USD (Go) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `NeverTwice-v4-CE`† | GPU `ResidentReranker` (`0`-LLM) | `N=250` | **183/250 (73.20%)** | **14/14 (100.00%)** | 191.54 | **$0.00** | **$0.023315** |
+| `ClaudeCode-memory-matched` | Synthetic `MEMORY.md` (LLM-write) | `N=250` | 107/250 (42.80%) | 13/14 (92.86%) | 0.62 | **$2.111927** | $2.157244 |
+| `Mem0-v2.2-infer` | LLM-write (`4`/type nested) | `N=24` | 21/24 (87.50%) | — | 172.71 | **$0.644238** | $0.646870 |
+| `Graphiti-1.0.1` | FalkorDB+LLM (capped at `$1.50`) | `N=3` | 2/3 (66.67%) | — | 151.86 | **$1.393610*** | $1.393914 |
 
 - **Inferential `m=1` (`N=250`):** `NeverTwice-v4-CE` vs `ClaudeCode-memory-matched`: **`+30.40 pp` `[+23.60, +37.20]`**, `89W / 13L`, exact `p=4.302e-15` (`SUPERIOR`).
+- **End-to-end Table 2 accounting (write + reader + judge, Go allowance USD):** `NeverTwice-v4-CE` `$0.00 + $0.019314 + $0.004001 = $0.023315`; `ClaudeCode-memory-matched` `$2.111927 + $0.041354 + $0.003963 = $2.157244`; `Mem0-v2.2-infer` `$0.644238 + $0.002239 + $0.000393 = $0.646870`; `Graphiti-1.0.1` `$1.393610 + $0.000252 + $0.000052 = $1.393914`.
 - **Nested descriptive slices (never extrapolated to `N=250`):**
   - `Mem0-v2.2-infer` (`N=24`): `21/24 (87.50%)` vs `NeverTwice-v4-CE` `18/24 (75.00%)` (`-12.50 pp [-29.17, +4.17]`, `1W/4L`, exact `p=0.375`, NS) and vs `NeverTwice-v4-CPU` `22/24 (91.67%)` (`+4.17 pp [0.0, +12.50]`, `1W/0L`, exact `p=1.0`, NS).
-  - `Graphiti-1.0.1` (`N=3`, stopped cleanly before unit 4 by pre-call HTTP `402` `$1.50` cap): `2/3 (66.67%)`, `0W/0L` tie vs both `NeverTwice-v4-CE` and `NeverTwice-v4-CPU`.
+  - `Graphiti-1.0.1` (`N=3`, `*`): total write USD **`$1.393610`** comprises **`$1.121480` on the 3 scored units** plus **`$0.272130` of aborted unit-4 writes** before the pre-call HTTP `402` `$1.50` arm cap triggered. `2/3 (66.67%)`, `0W/0L` tie vs both `NeverTwice-v4-CE` and `NeverTwice-v4-CPU`.
 
-### V5 Secondary External Confirmation — BEAM 128k (`20` independent clusters, equal weight)
+### V5 Secondary External Evaluation — BEAM 128k (`20` independent clusters, equal weight)
+
+> **Protocol deviations (confirmatory-success wording withdrawn):** BEAM 128k used a **custom binary rubric judge** rather than the preregistered official scorer, and **failed** the preregistered zero-abstention-regression criterion (`6` abstention regressions vs `Mem0-v2.2-raw`, `6` vs `LangMem-Persistent`, and `1` regression + `1` gain vs `B0`). Treat BEAM 128k strictly as a secondary external evaluation.
 
 | Arm | Cluster mean | Micro (`400` q) | Abstention (`40` q) | Contrast vs `NT-v4-CPU` (Holm `m=3`) |
 |---|---:|---:|---:|---|
@@ -263,7 +267,7 @@ Generated strictly from [summary.json](summary.json) (verify offline with `pytho
 
 ### V5 Dual Judge Audit (Blind Cross-Family `openai/gpt-6.3-astra#xhigh` + DeepSeek Order-Flip)
 
-Diagnostic audit only (`primary_scores_altered = false`). All arm labels and DeepSeek verdicts were stripped before sending to `openai/gpt-6.3-astra#xhigh`:
+Diagnostic audit only (`primary_scores_altered = false`). All arm labels and DeepSeek verdicts were stripped before sending to `openai/gpt-6.3-astra#xhigh`. `"Balanced"` applies to **`question_type` only**: the `48` answerable responses cover **`44` distinct questions** with **`0` `B0` responses**; the `28` discordant `_abs` responses cover **`4` distinct questions**; and the DeepSeek order-flip check also varied rubric wording.
 - **Overall (`n=76`: `48` balanced answerable + all `28` discordant `_abs`):** DeepSeek vs blind Astra **`97.37%` (`74/76`, `κ=0.9435`)**; DeepSeek orig vs order-flip **`96.05%` (`73/76`, `κ=0.9145`)**. Zero disagreements on any NeverTwice item (`v4-CPU`, `v4-CE`, `B0`).
 - **Answerable balanced (`n=48`):** DeepSeek vs Astra **`97.92%` (`κ=0.9579`)**; orig vs flip **`97.92%` (`κ=0.9579`)**.
 - **Discordant `_abs` (`n=28`):** DeepSeek vs Astra **`96.43%` (`κ=0.9000`)**; orig vs flip **`92.86%` (`κ=0.7879`)**.
@@ -271,11 +275,12 @@ Diagnostic audit only (`primary_scores_altered = false`). All arm labels and Dee
 ### V5 Table 3 (Native CLI Reference) & Table 4 (A6 Interleaved Executable Coding + A4 Resident CE)
 
 - **Table 3:** Reuses frozen V4 Native CLI receipts (`ClaudeCode-native-2.1.287` on DeepSeek proxy, Section 8 Table 2 above; separate harness-level table).
-- **Table 4 (A6 interleaved 5-arm + irrelevant controls, `680` rows, `2,595/2,596` HTTP 200, `0` `BAD_JSON`, `0` write tokens, `$0.081228` Go USD):**
+- **Table 4 (A6 interleaved 5-arm + irrelevant controls, pinned to `c83549f`, `680` rows, `2,595/2,596` HTTP 200, `0` `BAD_JSON`, `0` write tokens, `$0.081228` Go USD):**
   - `static-AST-only`: `60/60` & `60/60`, **`2,060.6`** total tok (`1,589.1` uncached), graph build **`22.44 ms`** (`66.7×` faster than `Graphify 0.9.132` `1,496.45 ms`; `3,566` vs `10,362` B).
   - `combined+fixed_guards`: `59/60` & `60/60`, **`0` `repeated_mistake_2a`** (vs `3` `Graphify`), **`2/60 fp_2b (3.33% > 2% target — disclosed)`**, **`2,333.6`** total (`-277.2` vs `Graphify`, Holm `p=0.0014`; `-1,631.7` vs `Stateless`, Holm `p=0.0008`), `1,516.5` uncached (`+57.8` vs `Graphify`, Holm `p=0.2892`, NS).
   - `Graphify-0.9.132-code-only`: `60/60` & `60/60`, `3` `repeated_mistake_2a`, `2,610.7` total (`1,458.7` uncached).
   - `episodic-only`: `59/60` & `59/60`, `2,994.5` total (`1,889.4` uncached).
   - `Stateless`: `58/60` & `60/60`, `3,965.2` total (`2,393.0` uncached).
   - Irrelevant controls (`n=20`): `control-irrelevant-code-only` lowered Stateless turns (`6.17 -> 3.25`, `2,875.8` tok); `control-irrelevant-mixed` inflated to `4,740.2` tok.
+  - **B3 default-promotion gate note:** Individual A5 components did not reach standalone statistical significance, and A6 missed both the `fp_2b <= 2%` target (`3.33%`) and uncached-token improvement vs `Graphify` (`+57.8`, Holm `p=0.2892`). Pending explicit owner decision on keeping A5 defaults enabled vs experimental for `3.3.0`.
 - **A4 Resident GPU CE (`BAAI/bge-reranker-v2-m3`, CUDA RTX 5090, `0` API):** Cold subprocess `p50/p95` `11,842.29 / 27,442.63 ms` → warm `rerank_scores` **`54.45 / 63.74 ms` (`217.5×`)**, warm `reorder` **`49.98 / 60.23 ms` (`237.0×`)**, `max |Δ| = 0.0` across `400` pairs, `0` fallbacks, peak VRAM `1,172.09 MiB`. CPU ONNX INT8 mini-CE remains deferred (none cached locally).
