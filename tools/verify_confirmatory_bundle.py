@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUNDLE = ROOT / "docs" / "confirmatory-2026-12"
 SUMMARY = BUNDLE / "summary.json"
 HERO_SVG = BUNDLE / "hero-confirmatory.svg"
+V5_HERO_SVG = BUNDLE / "v5-confirmatory-hero.svg"
 
 REQUIRED_SECTIONS = (
     "d2_longmemeval_s_v315",
@@ -28,6 +29,7 @@ REQUIRED_SECTIONS = (
     "v3_onboarding_and_profiling",
     "v4_stage4b_docker_h2h",
     "v4_native_cli_separate_table",
+    "v5_confirmatory_2026_12",
 )
 
 BAD_PATTERNS = (
@@ -110,6 +112,33 @@ def main() -> int:
         for needle in (loc_xr0, loc_xr1, loc_nc, "No SOTA claims"):
             if needle not in svg:
                 errors.append(f"hero-confirmatory.svg missing expected data token: {needle!r}")
+
+    # Validate V5 confirmatory arithmetic & v5-confirmatory-hero.svg
+    v5 = data.get("v5_confirmatory_2026_12", {})
+    if v5:
+        v5_scores = (v5.get("lme_s_tier2") or {}).get("arm_scores", {})
+        for arm, row in v5_scores.items():
+            if row["n_ans"] > 0:
+                got_pct = round(100.0 * row["ans_correct"] / row["n_ans"], 2)
+                if abs(got_pct - float(row["ans_pct"])) > 0.02:
+                    errors.append(f"V5 LME-S pct mismatch for {arm}: {got_pct} vs {row['ans_pct']}")
+        v5_rec = v5.get("receipts") or {}
+        for sk in ("lme", "beam", "proxy"):
+            if int((v5_rec.get(sk) or {}).get("max_reasoning_tokens", -1)) != 0:
+                errors.append(f"V5 {sk} max_reasoning_tokens != 0")
+        tot_calc = sum(float((v5_rec.get(sk) or {}).get("allowance_usd_total", 0.0)) for sk in ("lme", "beam", "proxy"))
+        if abs(tot_calc - float(v5_rec.get("grand_total_allowance_usd", -1.0))) > 1e-4:
+            errors.append(f"V5 grand_total_allowance_usd mismatch: {tot_calc:.6f} vs {v5_rec.get('grand_total_allowance_usd')}")
+        if not V5_HERO_SVG.is_file():
+            errors.append("missing v5-confirmatory-hero.svg")
+        else:
+            v5_svg = V5_HERO_SVG.read_text(encoding="utf-8")
+            cpu_tok = f"{v5_scores['NeverTwice-v4-CPU']['ans_pct']:.1f}%"
+            ce_tok = f"{v5_scores['NeverTwice-v4-CE']['ans_pct']:.1f}%"
+            beam_tok = f"{v5['beam_128k']['cluster_means_pct']['NeverTwice-v4-CPU']:.1f}%"
+            for needle in (cpu_tok, ce_tok, beam_tok, "No SOTA claims"):
+                if needle not in v5_svg:
+                    errors.append(f"v5-confirmatory-hero.svg missing expected data token: {needle!r}")
 
     # Hygiene scan on sanitized docs/confirmatory-2026-12/ files
     for fp in sorted(BUNDLE.iterdir()):

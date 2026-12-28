@@ -204,3 +204,78 @@ All coding arms used `json_mode=True` (`0` `BAD_JSON`), `0` `reasoning_tokens`, 
 
 - **V2 (`xrerank x diversify`, RTX 5090 offline, 0 fallbacks):** `_resolve_diversify("auto") -> True` enabled across budgets (`coding_dev` `N=30` projects: `xr1_dv1 - xr1_dv0` MRR `+0.0028 [+0.0008, +0.0053]`; `LoCoMo dev` `K=2` caveat; `physics_dev` ceiling `1.000`); `NEVERTWICE_XRERANK="auto"` unchanged.
 - **V3 onboarding & airplane-mode:** Real binaries detected (`claude 2.1.287`, `codex-cli 0.172.0`, `opencode v2.4.5`; `cursor NOT_INSTALLED`). Cold-start hooks: `SessionStart` p50/p95 `54.73 / 58.12 ms`, `PreToolUse` `61.55 / 65.75 ms`. FTS5 scaling delta (`100 -> 4,000` notes): `+11.4 ms` (`2.0 s` floor caused by Windows loopback refusal on dead `OLLAMA_HOST`). Offline RTX 5090 `xr1_dv1`: recall p50/p95 **`30.83 / 41.17 ms`**, peak CUDA VRAM **`2,190 MiB`**. Socket-blocked Airplane-Mode: **`0` external network attempts** (`captured=True, recall_hits=1, doctor_ok=True`; `peak_rss_mib` returned `0.0` due to missing ctypes `argtypes`).
+
+---
+
+## 9. V5 Confirmatory Evaluation (`e32c1a1` — Zero Manual Training, Zero LLM Writes)
+
+Generated strictly from [summary.json](summary.json) (verify offline with `python tools/verify_confirmatory_bundle.py`; regenerate charts with `python tools/plot_confirmatory.py`). **No SOTA claims.** Separate tables keep 0-LLM-write CPU parity, GPU/LLM-write, Native CLI, and executable coding strictly apart.
+
+- **Benchmarked HEAD:** `e32c1a112d31a76c8778ed15ad960c5cb5a60816` (`NeverTwice-v4-CPU` / `NeverTwice-v4-CE`); frozen pre-A3 date-fixed baseline `NeverTwice-B0-A1-d1m1` at `c75e7516f0a22c1092889c2e96ec99507ee3336b`.
+- **Post-benchmark bugfix (`2bc5b4e`, disclosed):** All V5 H2H (`LME-S N=250 + 14 _abs`), BEAM 128k (`20` clusters), and A6 coding (`N=60`) numbers below were measured on frozen `e32c1a1`. Post-benchmark commit `2bc5b4e` fixes 4 defects in `nevertwice/memory_search.py` surfaced by full `pytest`: (a) `_apply_temporal_boost_and_endpoints` re-sorted by pre-CE/pre-diversify hybrid `score` even on non-temporal queries (so `e32c1a1`'s `v4-CPU 80.40%` ran non-temporal queries in score order rather than session-diversified order, and `v4-CE 73.20%` had `_ce.reorder` overwritten by hybrid `score` + `RERANK_POOL=15` truncation), (b) `KeyError: 'score'` on scoreless reranked hits, (c) `_guarded_rare_bridge` re-injecting already-folded `earlier` siblings, and (d) `use_two_pool` omitting `assistant_candidates` from hybrid `_low_confidence`. Paid V5 H2H has **not** been re-run on `2bc5b4e`.
+- **Frozen protocol:** `PREREG-V5-H2H.json` SHA-256 `fb8b0c898d7e89bca67ee0a7585517c4eadec5c51ec4498db6064de7dc13bf06`; split manifest SHA-256 `9f392c31a77a02d7f81c3173a2a88c0c836dc6251bce7e20cf69078955025c7a`.
+- **Model, embedder & spend:** `opencode-go/deepseek-v4.1-flash` (`temperature=0`, `thinking=disabled`, `max_reasoning_tokens=0` across all `24,923` logged calls: `16,448/16,451` LME, `4,000/4,002` BEAM, `4,155/4,470` proxy incl. retried `429`s; `0` empty completions). Shared offline `BAAI/bge-m3` (`1024d`, `max_length=2048`). Reconciled OpenCode Go allowance USD: **`$4.704248`** (`LME $2.380688` + `BEAM $0.285712` + `Proxy $2.037848`; **NeverTwice write USD = `$0.00`**). Local RTX 5090 compute is unbilled in API USD.
+- **Exposure disclosure:** LongMemEval-S is **Tier-2 cleaned-campaign-held-out** (`N=250` answerable + `14 _abs`; Tier-3 note: the 2026-09 uncleaned `head_to_head_s.json` predated `longmemeval_s_cleaned.json`). **BEAM 128k** (`20` conversations) is untouched secondary external confirmation.
+
+![Data-driven V5 confirmatory chart generated from summary.json showing LongMemEval-S Tier-2 N=250, BEAM 128k 20-cluster accuracy, and A6 interleaved executable coding tokens](v5-confirmatory-hero.svg)
+
+### V5 Table 1 — LongMemEval-S Tier-2 (`N=250 + 14 _abs`, Primary 0-LLM-write CPU Parity)
+
+| Arm | Class | Answerable (`N=250`) | `_abs` (`N=14`) [CP95%] | `p50` ret ms | Med chars | Write USD |
+|---|---|---:|---:|---:|---:|---:|
+| `NeverTwice-v4-CPU` | Primary (`0`-LLM, `0`-CE) | **201/250 (80.40%)** | 13/14 (92.86%) `[66.13, 99.82]` | 233.36 | 3,507 | **$0.00** |
+| `NeverTwice-B0-A1-d1m1` | Frozen `c75e751` (`0`-LLM) | 149/250 (59.60%) | **14/14 (100.00%)** `[76.84, 100.0]` | 223.38 | 3,801 | **$0.00** |
+| `Mem0-v2.2-raw` | Qdrant+BM25 (`infer=False`) | 91/250 (36.40%) | 13/14 (92.86%) `[66.13, 99.82]` | 151.66 | 6,000 | $0.00 |
+| `LangMem-Persistent` | Native `SqliteStore` | 87/250 (34.80%) | 12/14 (85.71%) `[57.19, 98.22]` | 60.67 | 6,000 | $0.00 |
+| `MemPalace-3.12.0`* | Descriptive 384d ONNX | 157/250 (62.80%) | 13/14 (92.86%) `[66.13, 99.82]` | 1,268.05 | 6,000 | $0.00 |
+
+- **Primary Holm `m=3` family (`NeverTwice-v4-CPU`):**
+  - vs `NeverTwice-B0-A1-d1m1`: **`+20.80 pp` `[+15.20, +26.80]`**, `59W / 7L`, exact `p=2.383e-11`, **Holm `p=2.383e-11`** (`SUPERIOR`)
+  - vs `Mem0-v2.2-raw`: **`+44.00 pp` `[+36.80, +51.60]`**, `123W / 13L`, exact `p=1.239e-23`, **Holm `p=3.718e-23`** (`SUPERIOR`)
+  - vs `LangMem-Persistent`: **`+45.60 pp` `[+38.00, +53.20]`**, `130W / 16L`, exact `p=2.215e-23`, **Holm `p=4.430e-23`** (`SUPERIOR`)
+- **Descriptive non-parity contrasts:** vs `MemPalace-3.12.0`* `+17.60 pp` `[+11.60, +24.00]` (`58W/14L`, exact `p=1.646e-07`); vs `NeverTwice-v4-CE` `+7.20 pp` `[+3.60, +10.80]` (`21W/3L`, exact `p=2.772e-04`).
+- **By `question_type` (`NeverTwice-v4-CPU`):** `knowledge-update` 37/38, `single-session-user` 33/35, `temporal-reasoning` 56/67, `multi-session` 44/64, `single-session-preference` 11/16, `single-session-assistant` 20/30 (vs `B0` 2/30).
+- **D11 `_abs` guard (HONEST CAVEAT):** **`NeverTwice-v4-CPU` FAILED D11** with **1** `1->0` regression vs `B0` (`a96c20ee_abs`, answered `'Harvard University'` instead of abstaining); **`NeverTwice-v4-CE` PASSED D11 (`14/14`, `0` regressions)**.
+
+### V5 Table 2 — Separate GPU / LLM-Write Class (`m=1` full `N=250` + Nested Descriptive Slices)
+
+| Arm | Class | Slice | Accuracy | `_abs` | `p50` ret ms | Write USD (Go) |
+|---|---|---:|---:|---:|---:|---:|
+| `NeverTwice-v4-CE`† | GPU `ResidentReranker` (`0`-LLM) | `N=250` | **183/250 (73.20%)** | **14/14 (100.00%)** | 191.54 | **$0.00** |
+| `ClaudeCode-memory-matched` | Synthetic `MEMORY.md` (LLM-write) | `N=250` | 107/250 (42.80%) | 13/14 (92.86%) | 0.62 | **$2.1119** |
+| `Mem0-v2.2-infer` | LLM-write (`4`/type nested) | `N=24` | 21/24 (87.50%) | — | 172.71 | **$0.6442** |
+| `Graphiti-1.0.1` | FalkorDB+LLM (capped at `$1.50`) | `N=3` | 2/3 (66.67%) | — | 151.86 | **$1.3936** |
+
+- **Inferential `m=1` (`N=250`):** `NeverTwice-v4-CE` vs `ClaudeCode-memory-matched`: **`+30.40 pp` `[+23.60, +37.20]`**, `89W / 13L`, exact `p=4.302e-15` (`SUPERIOR`).
+- **Nested descriptive slices (never extrapolated to `N=250`):**
+  - `Mem0-v2.2-infer` (`N=24`): `21/24 (87.50%)` vs `NeverTwice-v4-CE` `18/24 (75.00%)` (`-12.50 pp [-29.17, +4.17]`, `1W/4L`, exact `p=0.375`, NS) and vs `NeverTwice-v4-CPU` `22/24 (91.67%)` (`+4.17 pp [0.0, +12.50]`, `1W/0L`, exact `p=1.0`, NS).
+  - `Graphiti-1.0.1` (`N=3`, stopped cleanly before unit 4 by pre-call HTTP `402` `$1.50` cap): `2/3 (66.67%)`, `0W/0L` tie vs both `NeverTwice-v4-CE` and `NeverTwice-v4-CPU`.
+
+### V5 Secondary External Confirmation — BEAM 128k (`20` independent clusters, equal weight)
+
+| Arm | Cluster mean | Micro (`400` q) | Abstention (`40` q) | Contrast vs `NT-v4-CPU` (Holm `m=3`) |
+|---|---:|---:|---:|---|
+| `NeverTwice-v4-CPU` | **37.75%** | 151/400 | 34/40 | reference |
+| `NeverTwice-v4-CE`† | 36.25% | 145/400 | 33/40 | separate GPU row |
+| `NeverTwice-B0-A1-d1m1` | 35.50% | 142/400 | 34/40 | `+2.25 pp [-1.50, +6.25]`, sign-flip `p=0.3379`, Holm `p=0.3379` (NS) |
+| `Mem0-v2.2-raw` | 17.75% | 71/400 | **40/40** | **`+20.00 pp [+15.50, +24.50]`**, sign-flip `p=7.629e-06`, Holm `p=2.289e-05` |
+| `LangMem-Persistent` | 17.75% | 71/400 | **40/40** | **`+20.00 pp [+15.25, +24.75]`**, sign-flip `p=7.629e-06`, Holm `p=2.289e-05` |
+
+### V5 Dual Judge Audit (Blind Cross-Family `openai/gpt-6.3-astra#xhigh` + DeepSeek Order-Flip)
+
+Diagnostic audit only (`primary_scores_altered = false`). All arm labels and DeepSeek verdicts were stripped before sending to `openai/gpt-6.3-astra#xhigh`:
+- **Overall (`n=76`: `48` balanced answerable + all `28` discordant `_abs`):** DeepSeek vs blind Astra **`97.37%` (`74/76`, `κ=0.9435`)**; DeepSeek orig vs order-flip **`96.05%` (`73/76`, `κ=0.9145`)**. Zero disagreements on any NeverTwice item (`v4-CPU`, `v4-CE`, `B0`).
+- **Answerable balanced (`n=48`):** DeepSeek vs Astra **`97.92%` (`κ=0.9579`)**; orig vs flip **`97.92%` (`κ=0.9579`)**.
+- **Discordant `_abs` (`n=28`):** DeepSeek vs Astra **`96.43%` (`κ=0.9000`)**; orig vs flip **`92.86%` (`κ=0.7879`)**.
+
+### V5 Table 3 (Native CLI Reference) & Table 4 (A6 Interleaved Executable Coding + A4 Resident CE)
+
+- **Table 3:** Reuses frozen V4 Native CLI receipts (`ClaudeCode-native-2.1.287` on DeepSeek proxy, Section 8 Table 2 above; separate harness-level table).
+- **Table 4 (A6 interleaved 5-arm + irrelevant controls, `680` rows, `2,595/2,596` HTTP 200, `0` `BAD_JSON`, `0` write tokens, `$0.081228` Go USD):**
+  - `static-AST-only`: `60/60` & `60/60`, **`2,060.6`** total tok (`1,589.1` uncached), graph build **`22.44 ms`** (`66.7×` faster than `Graphify 0.9.132` `1,496.45 ms`; `3,566` vs `10,362` B).
+  - `combined+fixed_guards`: `59/60` & `60/60`, **`0` `repeated_mistake_2a`** (vs `3` `Graphify`), **`2/60 fp_2b (3.33% > 2% target — disclosed)`**, **`2,333.6`** total (`-277.2` vs `Graphify`, Holm `p=0.0014`; `-1,631.7` vs `Stateless`, Holm `p=0.0008`), `1,516.5` uncached (`+57.8` vs `Graphify`, Holm `p=0.2892`, NS).
+  - `Graphify-0.9.132-code-only`: `60/60` & `60/60`, `3` `repeated_mistake_2a`, `2,610.7` total (`1,458.7` uncached).
+  - `episodic-only`: `59/60` & `59/60`, `2,994.5` total (`1,889.4` uncached).
+  - `Stateless`: `58/60` & `60/60`, `3,965.2` total (`2,393.0` uncached).
+  - Irrelevant controls (`n=20`): `control-irrelevant-code-only` lowered Stateless turns (`6.17 -> 3.25`, `2,875.8` tok); `control-irrelevant-mixed` inflated to `4,740.2` tok.
+- **A4 Resident GPU CE (`BAAI/bge-reranker-v2-m3`, CUDA RTX 5090, `0` API):** Cold subprocess `p50/p95` `11,842.29 / 27,442.63 ms` → warm `rerank_scores` **`54.45 / 63.74 ms` (`217.5×`)**, warm `reorder` **`49.98 / 60.23 ms` (`237.0×`)**, `max |Δ| = 0.0` across `400` pairs, `0` fallbacks, peak VRAM `1,172.09 MiB`. CPU ONNX INT8 mini-CE remains deferred (none cached locally).

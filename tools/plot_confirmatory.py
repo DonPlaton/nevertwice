@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SUMMARY_PATH = ROOT / "docs" / "confirmatory-2026-12" / "summary.json"
 OUT_SVG = ROOT / "docs" / "confirmatory-2026-12" / "hero-confirmatory.svg"
+OUT_V5_SVG = ROOT / "docs" / "confirmatory-2026-12" / "v5-confirmatory-hero.svg"
 OUT_PNG = ROOT / "docs" / "confirmatory-2026-12" / "v4-h2h-and-coding.png"
 OUT_SOCIAL = ROOT / "docs" / "social-preview-v3.2.png"
 
@@ -275,11 +276,110 @@ def build_matplotlib_charts(summary: dict) -> bool:
     return True
 
 
+def build_v5_hero_svg(summary: dict) -> str:
+    v5 = summary["v5_confirmatory_2026_12"]
+    lme = v5["lme_s_tier2"]["arm_scores"]
+    beam = v5["beam_128k"]["cluster_means_pct"]
+    a6 = v5["a6_interleaved_coding_v5"]["arms"]
+    ba = v5["blind_judge_audit"]["overall"]["deepseek_vs_astra"]
+    tot_usd = v5["receipts"]["grand_total_allowance_usd"]
+
+    parts: list[str] = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="476" viewBox="0 0 960 476" role="img" '
+        'aria-label="Nevertwice V5 confirmatory benchmarks from summary.json">',
+        '<rect width="960" height="476" rx="14" fill="#0d1117"/>',
+        '<rect x="1" y="1" width="958" height="474" rx="13" fill="none" stroke="#30363d" stroke-width="1"/>',
+        '<text x="28" y="34" font-size="17" font-weight="700" fill="#f0f6fc" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        'Nevertwice V5 (e32c1a1) — Held-Out Benchmarks (Zero Manual Training, Zero LLM Writes)</text>',
+        '<text x="28" y="54" font-size="11.0" fill="#8b949e" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        f'Strictly from summary.json · DeepSeek-v4.1-flash (reasoning=0, ${tot_usd:.2f} Go) · '
+        f'Blind Astra-xhigh judge: {ba["agreement_pct"]:.1f}% (κ={ba["cohen_kappa"]:.2f})</text>',
+        # Left card: LME-S Tier-2 N=250
+        '<rect x="24" y="72" width="448" height="230" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>',
+        '<text x="40" y="96" font-size="13" font-weight="700" fill="#f0f6fc" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        'LongMemEval-S Tier-2 (N=250 + 14 _abs)</text>',
+        '<text x="40" y="112" font-size="10" fill="#8b949e" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        'Table 1: 0-LLM CPU parity solid · GPU / LLM-write / 384d dashed</text>',
+    ]
+    lme_rows = [
+        ("NT-v4-CPU ($0)", lme["NeverTwice-v4-CPU"]["ans_pct"], "#3fb950", "13/14 _abs*", False),
+        ("NT-v4-CE (GPU)†", lme["NeverTwice-v4-CE"]["ans_pct"], "#58a6ff", "14/14 _abs", True),
+        ("MemPalace 384d‡", lme["MemPalace-3.12.0"]["ans_pct"], "#a371f7", "non-parity", True),
+        ("NT-B0 (c75e751)", lme["NeverTwice-B0-A1-d1m1"]["ans_pct"], "#2ea043", "14/14 _abs", False),
+        ("CC-matched (LLM)", lme["ClaudeCode-memory-matched"]["ans_pct"], "#d29922", "$2.11 write", True),
+        ("Mem0-v2.2-raw", lme["Mem0-v2.2-raw"]["ans_pct"], "#6e7681", "0-LLM", False),
+        ("LangMem (SQLite)", lme["LangMem-Persistent"]["ans_pct"], "#6e7681", "0-LLM", False),
+    ]
+    yy = 126
+    for lbl, val, col, bdg, is_dashed in lme_rows:
+        parts.append(_bar_svg(172, yy, 168, val, 100.0, col, lbl, f"{val:.1f}%", bdg, h=15.5, dashed=is_dashed))
+        yy += 24
+
+    # Right card: BEAM 128k 20 clusters
+    parts += [
+        '<rect x="488" y="72" width="448" height="230" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>',
+        '<text x="504" y="96" font-size="13" font-weight="700" fill="#f0f6fc" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        'BEAM 128k (20 untouched clusters, equal weight)</text>',
+        '<text x="504" y="112" font-size="10" fill="#8b949e" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        'Exact sign-flip Holm m=3: +20.0 pp vs Mem0-raw &amp; LangMem (p=2.3e-5)</text>',
+    ]
+    beam_rows = [
+        ("NT-v4-CPU ($0)", beam["NeverTwice-v4-CPU"], "#3fb950", "34/40 abs", False),
+        ("NT-v4-CE (GPU)†", beam["NeverTwice-v4-CE"], "#58a6ff", "33/40 abs", True),
+        ("NT-B0 (c75e751)", beam["NeverTwice-B0-A1-d1m1"], "#2ea043", "NS vs v4", False),
+        ("Mem0-v2.2-raw", beam["Mem0-v2.2-raw"], "#6e7681", "40/40 abs", False),
+        ("LangMem (SQLite)", beam["LangMem-Persistent"], "#6e7681", "40/40 abs", False),
+    ]
+    yy = 136
+    for lbl, val, col, bdg, is_dashed in beam_rows:
+        parts.append(_bar_svg(636, yy, 176, val, 100.0, col, lbl, f"{val:.1f}%", bdg, h=18.0, dashed=is_dashed))
+        yy += 30
+
+    # Bottom wide card: A6 interleaved coding N=60
+    parts += [
+        '<rect x="24" y="318" width="912" height="122" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>',
+        '<text x="40" y="340" font-size="13" font-weight="700" fill="#f0f6fc" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        'A6 Interleaved Executable Coding (N=60 repos, mean 2a+2b total tokens — lower is better; 0 BAD_JSON)</text>',
+    ]
+    c_items = [
+        ("static-AST-only", a6["static-AST-only"], "#3fb950", "60/60 · 22.4 ms"),
+        ("combined+guards", a6["combined+fixed_guards"], "#2ea043", "59/60 · 0 rep · 2 fp§"),
+        ("Graphify 0.9.132", a6["Graphify-0.9.132-code-only"], "#58a6ff", "60/60 · 3 rep · 1496 ms"),
+        ("episodic-only", a6["episodic-only"], "#d29922", "59/59 · 0-LLM"),
+        ("Stateless", a6["Stateless"], "#f85149", "58/60 · baseline"),
+    ]
+    max_tok = max(d["mean_total_tokens_2a_plus_2b"] for _, d, _, _ in c_items) * 1.05
+    yy = 352
+    for lbl, d, col, bdg in c_items:
+        val = d["mean_total_tokens_2a_plus_2b"]
+        parts.append(_bar_svg(192, yy, 360, val, max_tok, col, lbl, f"{val:,.0f} tok", bdg, h=14.0))
+        yy += 17.5
+
+    parts += [
+        '<text x="28" y="460" font-size="9.5" fill="#8b949e" '
+        'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">'
+        '*D11 FAIL on v4-CPU (1 reg: a96c20ee_abs); v4-CE PASS (14/14).  †Separate GPU row.  '
+        '‡384d non-parity.  §fp_2b=3.3% &gt; 2% target.  No SOTA claims.</text>',
+        '</svg>',
+    ]
+    return "\n".join(parts) + "\n"
+
+
 def main() -> int:
     summary = json.loads(SUMMARY_PATH.read_text(encoding="utf-8"))
     OUT_SVG.write_text(build_hero_svg(summary), encoding="utf-8", newline="\n")
-    wrote_png = build_matplotlib_charts(summary)
     print(f"Wrote {OUT_SVG.relative_to(ROOT)} ({OUT_SVG.stat().st_size} bytes)")
+    if "v5_confirmatory_2026_12" in summary:
+        OUT_V5_SVG.write_text(build_v5_hero_svg(summary), encoding="utf-8", newline="\n")
+        print(f"Wrote {OUT_V5_SVG.relative_to(ROOT)} ({OUT_V5_SVG.stat().st_size} bytes)")
+    wrote_png = build_matplotlib_charts(summary)
     if wrote_png:
         print(f"Wrote {OUT_PNG.relative_to(ROOT)} ({OUT_PNG.stat().st_size} bytes)")
         print(f"Wrote {OUT_SOCIAL.relative_to(ROOT)} ({OUT_SOCIAL.stat().st_size} bytes)")

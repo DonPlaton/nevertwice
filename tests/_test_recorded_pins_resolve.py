@@ -298,8 +298,12 @@ print("\n- and the inventory is pinned, so new pins cannot arrive unnoticed -")
 #: against f844a31 with none lost (200 -> 201 artifacts; 312 -> 314 kinds).
 #: 2026-12-24, V5 confirmatory-2026-12 update: no new artifact, +1 kind (v4_code_head in
 #: docs/confirmatory-2026-12/summary.json); 201 artifacts unchanged; 314 -> 315 kinds.
+#: 2026-12-28, V5 confirmatory-2026-12 A8: no new artifact, +4 kinds, all gained in
+#: docs/confirmatory-2026-12/summary.json under v5_confirmatory_2026_12.{code_head, b0_head,
+#: prereg_sha256, splits_sha256}; diffed against e32c1a1 with zero keys removed (201 artifacts
+#: unchanged; 315 -> 319 kinds over 406 values).
 check("the number of pinned artifacts has not moved", len(artifacts) == 201, str(len(artifacts)))
-check("and the number of pin KINDS has not moved", len(kinds) == 315,
+check("and the number of pin KINDS has not moved", len(kinds) == 319,
       f"{len(kinds)} kinds over {len(pins)} values")
 
 print(f"\n{'ALL OK' if not FAILS else f'{FAILS} FAILED'}")
