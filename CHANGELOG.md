@@ -5,6 +5,43 @@ versions are [semantic](https://semver.org). Dates are UTC.
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-29
+
+Interim engineering release consolidating V5 retrieval, resident cross-encoder, AST coding graph,
+and post-audit fixes (zero manual training, zero core dependencies):
+
+### Added
+- **Resident CUDA cross-encoder worker** (`nevertwice/reranker_ce.py`, `ResidentReranker`):
+  warm `reorder` p50/p95 `49.98 / 60.23 ms` (`237x` vs cold subprocess), `max |delta| = 0.0`,
+  `0` fallbacks, safe shutdown and TLS fallback accounting.
+- **Upgraded stdlib AST neighborhood graph & static-prefix session delta**
+  (`nevertwice/graphify.py`, `22.44 ms` graph build; `nevertwice/session_delta.py`).
+- **Two-pool assistant evidence retrieval** (`NEVERTWICE_TWO_POOL=1`, confirmed `ssa` gain,
+  strictly preserving `low_confidence=True` on assistant context).
+- **Compact index-time role tags & unified unambiguous date parsing** (`nevertwice/temporal.py`).
+- **Experimental opt-in A5 toggles** (default `0` in `3.3.0` pending standalone `4.0.0`
+  confirmation): `NEVERTWICE_TEMPORAL_PARSE=0`, `NEVERTWICE_RARE_BRIDGE=0`,
+  `NEVERTWICE_ADAPTIVE_EXPAND=0`, `NEVERTWICE_MARGINAL_PACK=0`.
+- **V5 confirmatory bundle & blind cross-family judge audit** in
+  `docs/confirmatory-2026-12/` (`summary.json`, `v5-confirmatory-hero.svg`, `README.md` §9).
+
+### Fixed
+- Post-benchmark `memory_search.py` defects (`2bc5b4e`): early return on non-temporal queries
+  and `xrerank_score` preservation in `_apply_temporal_boost_and_endpoints`, safe `h.get("score")`
+  default, folded `earlier` exclusion in `_guarded_rare_bridge`, and two-pool hybrid
+  `_low_confidence` calculation.
+- Removed owner-local Windows paths from `nevertwice/repair_evidence.py` `_PROTECTED` default.
+- Corrected A6 coding provenance (`c83549f`), BEAM 128k judge/abstention protocol disclosures,
+  Graphiti aborted unit-4 write spend (`$0.272130`), Table 2 end-to-end accounting, and F1–F4
+  qualifiers per independent RC audit (`2a93df6`).
+
+### Notes & Limits
+- Published V5 H2H (`LME-S Tier-2 N=250 + 14 _abs`) and BEAM 128k numbers reflect frozen
+  `e32c1a1`; A6 coding reflects `c83549f`. Paid H2H has **not** been re-run on `2bc5b4e`.
+- `v4.0.0` will individually test and confirm `NEVERTWICE_TEMPORAL_PARSE` and
+  `NEVERTWICE_RARE_BRIDGE`, re-measure the fixed retrieval path, and only then promote
+  confirmed toggles to default.
+
 ## [3.2.0] - 2026-12-24
 
 Release candidate consolidating Milestones V1–V5 (zero manual training, zero core dependencies):

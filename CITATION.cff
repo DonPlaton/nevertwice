@@ -10,8 +10,8 @@ type: software
 authors:
   - family-names: Chernov
     given-names: Platon
-version: "3.2.0"
-date-released: "2026-12-24"
+version: "3.3.0"
+date-released: "2026-12-29"
 url: "https://github.com/DonPlaton/nevertwice"
 repository-code: "https://github.com/DonPlaton/nevertwice"
 license: MIT
