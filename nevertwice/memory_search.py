@@ -295,6 +295,10 @@ def _guarded_rare_bridge(
     qtok = {t for t in _query_tokens(query) if t}
     q_ents = _entity_tokens(query)
     present = {h.get("stem") for h in results if h.get("stem")}
+    for h in results:
+        for e in (h.get("earlier") or ()):
+            if e:
+                present.add(e)
     doc_toks: dict[str, set[str]] = {}
     df: dict[str, int] = {}
     sess_ids: set[str] = set()
@@ -371,21 +375,31 @@ def _apply_temporal_boost_and_endpoints(
     """Apply soft additive temporal boost and preserve duration endpoints without dropping unknowns."""
     if not hits:
         return hits
+    has_targets = bool(parsed_query.get("ranges") or parsed_query.get("target_days"))
+    is_duration = bool(parsed_query.get("is_duration"))
+    if not has_targets and not is_duration:
+        return list(hits)[:k]
     scored = []
+    any_boost = False
     for idx, h in enumerate(hits):
         stem = str(h.get("stem") or "")
         stmt = _evidence._statement_date(h, meta_map.get(stem))
         events = _temporal.extract_event_dates(h.get("description", ""), statement_day=stmt)
-        boost = _temporal.score_temporal_match(parsed_query, stmt, events)
+        boost = _temporal.score_temporal_match(parsed_query, stmt, events) if has_targets else 0.0
         new_h = dict(h)
+        base_score = float(h.get("score") or 0.0)
         if boost > 0.0:
-            new_h["score"] = round(float(h.get("score") or 0.0) + boost, 3)
+            any_boost = True
+            new_h["score"] = round(base_score + boost, 3)
+        xr_val = h.get("xrerank_score")
+        sort_key = (float(xr_val) + boost) if xr_val is not None else (base_score + boost)
         eff_day = min(events) if events else stmt
         max_day = max(events) if events else stmt
-        scored.append((new_h["score"], idx, new_h, eff_day, max_day))
-    scored.sort(key=lambda t: (-t[0], t[1]))
+        scored.append((sort_key, idx, new_h, eff_day, max_day))
+    if any_boost:
+        scored.sort(key=lambda t: (-t[0], t[1]))
     ordered = [t[2] for t in scored]
-    if not parsed_query.get("is_duration") or k < 2:
+    if not is_duration or k < 2:
         return ordered[:k]
     dated = [(t[3], t[4], t[2]) for t in scored if t[3] is not None]
     if len(dated) < 2:
@@ -567,7 +581,13 @@ def search_core(query: str, project: str | None = None, k: int = 10,
                 fsc *= m._salience_mult(s, r)
                 scored.append((fsc, s, r))
             mode = "hybrid"
-        if m._low_confidence(raw):
+        raw_conf = raw
+        if assistant_candidates:
+            asst_sims = [m.cosine(qvec, r.get("vec") or []) for _, r in assistant_candidates
+                         if isinstance(r.get("vec"), list)]
+            if asst_sims:
+                raw_conf = sorted(raw + asst_sims, reverse=True)
+        if m._low_confidence(raw_conf):
             mode = mode + " (low-confidence)"
     else:
         # embedder pinged OK but the query embed failed → IDF-weighted BM25 ranking. Mark it
